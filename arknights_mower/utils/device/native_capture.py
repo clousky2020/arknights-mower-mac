@@ -8,11 +8,30 @@ from threading import Event, Lock, RLock
 
 import numpy as np
 
+from arknights_mower.utils.device.capture_time import CaptureRequest
 from arknights_mower.utils.device.io_budget import io_timeout
 from arknights_mower.utils.device.owned import close_process
 
 CAPTURE_TIMEOUT = 10
 JOIN_TIMEOUT = 1
+
+
+def bottom_up_to_rgb(pixels, output, *, repeated_capture):
+    """将 MuMu 的倒序 RGBA 行或雷电的倒序 BGR 行写入正向 RGB 画面。"""
+    if repeated_capture:
+        import cv2
+
+        conversion = cv2.COLOR_RGBA2RGB if pixels.shape[2] == 4 else cv2.COLOR_BGR2RGB
+        rgb = cv2.cvtColor(pixels, conversion, dst=output)
+        return cv2.flip(rgb, 0, dst=rgb)
+
+    # 单帧连接测试在首次采集后结束，首次转换仅使用已载入的 NumPy。
+    rgb = pixels[::-1, :, :3] if pixels.shape[2] == 4 else pixels[::-1, :, ::-1]
+    if output is None:
+        return rgb.copy()
+    for channel in range(3):
+        output[:, :, channel] = rgb[:, :, channel]
+    return output
 
 
 class NativeCaptureSession:
@@ -78,16 +97,19 @@ class NativeCaptureSession:
                 self._channel.send("capture")
                 while not self._channel.poll(min(0.05, self._remaining(deadline))):
                     pass
-                status, message, code, size = self._channel.recv()
-                if status != "ok":
+                response = self._channel.recv()
+                if response[0] != "ok":
+                    _, message, code, size = response
                     failure = self._error_type(message)
                     failure.return_code = code
                     failure.actual_size = size
                     raise failure
+                _, requested_at = response
                 self._remaining(deadline)
-                return (
+                frame = (
                     np.frombuffer(self._buffer, np.uint8).reshape(1080, 1920, 3).copy()
                 )
+                return CaptureRequest(requested_at).received(frame)
             except Exception as exc:
                 if isinstance(exc, (EOFError, BrokenPipeError)):
                     self._failure = self._error_type(

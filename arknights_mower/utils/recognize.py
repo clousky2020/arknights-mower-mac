@@ -1,7 +1,7 @@
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import partial
+from functools import lru_cache, partial
 from typing import List, Optional, Tuple
 
 import cv2
@@ -23,11 +23,24 @@ from arknights_mower.utils.log import logger, save_screenshot_frame
 from arknights_mower.utils.matcher import Matcher, resource_template_features
 from arknights_mower.utils.operation_timing import timed_step
 from arknights_mower.utils.scene import Scene, SceneComment
+from arknights_mower.utils.scene_recovery import claim_scene_restart
 from arknights_mower.utils.vector import va
 
 
 class RecognizeError(Exception):
     pass
+
+
+@lru_cache(maxsize=1)
+def _access_record_video_title(shape, pixels):
+    """视频画面归一化后的标题比标准截图中的标题小。"""
+    height, width = shape
+    template = np.frombuffer(pixels, dtype=np.uint8).reshape(shape)
+    return cv2.resize(
+        template,
+        (round(width * 0.85), round(height * 0.95)),
+        interpolation=cv2.INTER_NEAREST,
+    )
 
 
 def captcha_panel_scope(gray: tp.GrayImage) -> tp.Scope | None:
@@ -78,12 +91,12 @@ class Recognizer:
         self.last_scene_time = datetime.now()
 
     def clear(self):
-        self.capture_started_at = None
         self.release_frame()
         self.scene = Scene.UNDEFINED
 
     def release_frame(self):
-        """释放当前标准画面帧和匹配结果，保留场景及观测计时。"""
+        """释放标准画面帧、采集时间和匹配结果，保留场景停留计时。"""
+        self.capture_started_at = None
         self._screencap = None
         self._img = None
         self._gray = None
@@ -122,16 +135,14 @@ class Recognizer:
         retry_times = config.MAX_RETRYTIME
         while retry_times > 0:
             try:
-                capture_started_at = None
                 if screencap is not None:
-                    self._screencap = screencap
-                    self._img = bytes2img(screencap)
-                    self._gray = bytes2img(screencap, True)
+                    self._install_frame(
+                        (screencap, bytes2img(screencap), bytes2img(screencap, True))
+                    )
                 else:
                     self.check_current_focus()
-                    capture_started_at = datetime.now()
-                    self._screencap, self._img, self._gray = self.device.screencap()
-                self.capture_started_at = capture_started_at
+                    legacy_requested_at = datetime.now()
+                    self._install_frame(self.device.screencap(), legacy_requested_at)
                 return
             except cv2.error as e:
                 logger.warning(e)
@@ -148,7 +159,11 @@ class Recognizer:
     def set_frame(self, frame) -> None:
         """安装本次手势按住期间的截图，后续输入仍照常清空缓存。"""
         self.update()
+        self._install_frame(frame)
+
+    def _install_frame(self, frame, legacy_requested_at=None):
         self._screencap, self._img, self._gray = frame
+        self.capture_started_at = getattr(frame, "requested_at", legacy_requested_at)
 
     def reset_after_external_control(self) -> None:
         """重新开始连续观测时，丢弃旧标准画面帧及场景停留计时。"""
@@ -175,6 +190,18 @@ class Recognizer:
         result = result[0][0]
         logger.debug(result)
         return result < 0.31
+
+    def _is_terminal_main(self) -> bool:
+        """七页签终端主页优先在左下角确认，其他布局继续全屏查找。"""
+        template = loadres("terminal_main", True)
+        height, width = template.shape
+        x, y = 90, 959
+        tab = self.gray[y : y + height, x : x + width]
+        if tab.shape == template.shape:
+            score = cv2.matchTemplate(tab, template, cv2.TM_CCOEFF_NORMED)[0, 0]
+            if score >= 0.98:
+                return True
+        return bool(self.find("terminal_main"))
 
     def check_current_focus(self) -> bool:
         if self.device.check_current_focus():
@@ -231,6 +258,7 @@ class Recognizer:
                 probe = getattr(self.device, "check_ui_responsive", None)
                 if probe is not None:
                     probe()
+                claim_scene_restart()
                 self.last_scene = None
                 self.last_scene_time = current_time
                 self.device.exit()
@@ -339,7 +367,7 @@ class Recognizer:
             self.scene = Scene.INFRA_ARRANGE
         elif self.find("arrange_confirm"):
             self.scene = Scene.INFRA_ARRANGE_CONFIRM
-        elif self.find("terminal_main"):
+        elif self._is_terminal_main():
             self.scene = Scene.TERMINAL_MAIN
         elif self.find("open_recruitment"):
             self.scene = Scene.RECRUIT_MAIN
@@ -617,7 +645,7 @@ class Recognizer:
             self.scene = Scene.RA_MAIN
         elif self.detect_index_scene():
             self.scene = Scene.INDEX
-        elif self.find("terminal_main"):
+        elif self._is_terminal_main():
             self.scene = Scene.TERMINAL_MAIN
         else:
             self.scene = Scene.UNKNOWN
@@ -664,7 +692,7 @@ class Recognizer:
         # 从首页进入隐秘战线
         elif self.detect_index_scene():
             self.scene = Scene.INDEX
-        elif self.find("terminal_main"):
+        elif self._is_terminal_main():
             self.scene = Scene.TERMINAL_MAIN
         elif self.find("main_theme"):
             self.scene = Scene.TERMINAL_MAIN_THEME
@@ -708,7 +736,7 @@ class Recognizer:
 
         elif self.detect_index_scene():
             self.scene = Scene.INDEX
-        elif self.find("terminal_main") is not None:
+        elif self._is_terminal_main():
             self.scene = Scene.TERMINAL_MAIN
         elif self.find("terminal_regular"):
             self.scene = Scene.TERMINAL_REGULAR
@@ -819,27 +847,25 @@ class Recognizer:
 
     def find_clue_access_record(self):
         """在固定区域比较完整标题字形，不读取文字或比较背景纹理。"""
-        title = self.img[250:365, 800:1120].astype(np.int16)
-        foreground = (
-            (title.min(axis=2) >= 190) & (title.max(axis=2) - title.min(axis=2) <= 40)
-        ).astype(np.uint8) * 255
+        red, green, blue = cv2.split(self.img[250:365, 800:1120])
+        darkest = cv2.min(cv2.min(red, green), blue)
+        brightest = cv2.max(cv2.max(red, green), blue)
+        foreground = cv2.bitwise_and(
+            cv2.inRange(darkest, 190, 255),
+            cv2.inRange(cv2.subtract(brightest, darkest), 0, 40),
+        )
+        if cv2.countNonZero(foreground) == 0:
+            return None
+
         template = loadres("clue/access_record_title", True)
-        # 两种标题尺寸分别来自标准截图和已有视频素材的标准化画面。
-        for scale_x, scale_y in ((1, 1), (0.85, 0.95)):
-            shape = cv2.resize(
-                template,
-                (
-                    round(template.shape[1] * scale_x),
-                    round(template.shape[0] * scale_y),
-                ),
-                interpolation=cv2.INTER_NEAREST,
-            )
-            result = cv2.matchTemplate(foreground, shape, cv2.TM_CCOEFF_NORMED)
+        video_title = _access_record_video_title(template.shape, template.tobytes())
+        for reference in (template, video_title):
+            result = cv2.matchTemplate(foreground, reference, cv2.TM_CCOEFF_NORMED)
             _, score, _, (x, y) = cv2.minMaxLoc(result)
             if score >= 0.68:
                 return (
                     (800 + x, 250 + y),
-                    (800 + x + shape.shape[1], 250 + y + shape.shape[0]),
+                    (800 + x + reference.shape[1], 250 + y + reference.shape[0]),
                 )
         return None
 

@@ -74,7 +74,12 @@ def solver(monkeypatch):
     instance.physical = ["杜林", "琴柳", "红", "陈", "银灰"]
 
     def observe(
-        room=ROOM, read_time_index=None, *, departing_plan=None, expected_agents=None
+        room=ROOM,
+        read_time_index=None,
+        *,
+        departing_plan=None,
+        expected_agents=None,
+        observed_facilities=None,
     ):
         instance.reads.append(list(read_time_index or []))
         for op in instance.op_data.operators.values():
@@ -198,6 +203,7 @@ def test_retention_change_still_completes_pending_roster_restoration(solver):
 
     arrange(solver)
 
+    solver.enter_room.assert_called_once_with(ROOM)
     assert solver.confirms == [["杜林", "琴柳", "黑角", "银灰", ""], FINAL]
     assert ROOM not in solver.task.dorm_recovery_restore
 
@@ -612,6 +618,7 @@ def test_dorm_without_single_manager_only_confirms_final_roster(solver, fixed):
         for index, name in enumerate(updated)
     ]
     arrange(solver, updated)
+    solver.enter_room.assert_called_once_with(ROOM)
     assert solver.confirms == [updated]
     assert all(not op.dorm_recovery_room for op in solver.op_data.operators.values())
 

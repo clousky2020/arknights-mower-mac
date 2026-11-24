@@ -11,7 +11,11 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.android_runtime_archive import RUNTIME_FILE, runtime_metadata  # noqa: E402
-from scripts.package_android import MIN_APK_VERSION_CODE, REQUIRED, RUNTIME_API  # noqa: E402
+from scripts.package_android import (  # noqa: E402
+    MIN_APK_VERSION_CODE,
+    REQUIRED,
+    RUNTIME_API,
+)
 
 
 def check(package: Path, version: str, revision: str) -> None:

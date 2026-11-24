@@ -19,7 +19,7 @@ callback = daily_checks.callback
 def test_mission_observation_is_a_round_check_for_both_real_entries(
     local, monkeypatch, entry
 ):
-    from arknights_mower.solvers import base_schedule, manual_tasks, mission
+    from arknights_mower.solvers import local_operation_execution, manual_tasks, mission
     from arknights_mower.utils.scheduler_task import TaskTypes
 
     solver = local.solver
@@ -33,7 +33,7 @@ def test_mission_observation_is_a_round_check_for_both_real_entries(
     def factory(*args):
         return SimpleNamespace(run=run)
 
-    monkeypatch.setattr(base_schedule, "MissionSolver", factory)
+    monkeypatch.setattr(local_operation_execution, "MissionSolver", factory)
     monkeypatch.setattr(mission, "MissionSolver", factory)
     if entry == "automatic":
         local.plan("1-7")
@@ -93,6 +93,7 @@ def test_display_observations_survive_real_save_restore_without_running(
     saved = record.load_state()
     assert saved["display_observations"] == maa_scheduler.display_observations
     maa_scheduler.display_observations = {}
+    maa_scheduler.scene = MagicMock(return_value=base_schedule.Scene.INFRA_MAIN)
     maa_scheduler.initialize_operators = MagicMock(return_value=None)
     maa_scheduler.run = MagicMock(side_effect=base_schedule.MowerExit)
     maa_scheduler._request_run_order_restoration_observations = MagicMock()
@@ -129,6 +130,7 @@ def test_locked_annihilation_notification_is_not_repeated_after_resume(
     assert saved["annihilation_lock_mail_day"] == game_time.date()
 
     maa_scheduler.annihilation_lock_mail_day = None
+    maa_scheduler.scene = MagicMock(return_value=base_schedule.Scene.INFRA_MAIN)
     maa_scheduler.initialize_operators = MagicMock(return_value=None)
     maa_scheduler.run = MagicMock(side_effect=base_schedule.MowerExit)
     maa_scheduler._request_run_order_restoration_observations = MagicMock()
