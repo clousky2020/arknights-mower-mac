@@ -117,8 +117,7 @@ const taskOptions = [
   { label: '生息演算 (MAA)', value: 'rcl' },
   { label: '生息演算', value: 'ra' },
   { label: '隐秘战线', value: 'sf' },
-  { label: '卫戍协议 · 个人极速模拟', value: 'garrison' },
-  { label: '复刻SS活动', value: 'event_rerun' }
+  { label: '卫戍协议 · 个人极速模拟', value: 'garrison' }
 ]
 const windowTaskOptions = [{ label: '跟随默认', value: 'default' }, ...taskOptions]
 const editingType = ref(null)
@@ -330,7 +329,8 @@ function configureWindow(window) {
 
 .long-task-table-wrap {
   overflow-x: auto;
-  border-radius: 10px;
+  border-radius: calc(10px * var(--mower-corner-scale));
+  corner-shape: var(--mower-corner-shape);
   box-shadow:
     0 0 0 1px rgba(0, 0, 0, 0.06),
     0 4px 12px rgba(0, 0, 0, 0.04);

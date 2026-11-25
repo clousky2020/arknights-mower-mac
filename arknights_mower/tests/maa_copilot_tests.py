@@ -1,9 +1,12 @@
+import hashlib
 import io
 import json
 import logging
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -35,7 +38,9 @@ def upload(data=SCRIPT):
     return library.store_script(json.dumps(data).encode())
 
 
-def test_import_deduplicates_and_queue_preserves_order_raid_and_navigation(files):
+def test_import_deduplicates_and_queue_preserves_order_raid_and_navigation(
+    files, tmp_path
+):
     info = upload()
     assert upload()["id"] == info["id"]
     other = upload({**SCRIPT, "stage_name": "CE-6"})
@@ -46,7 +51,7 @@ def test_import_deduplicates_and_queue_preserves_order_raid_and_navigation(files
             {"id": info["id"]},
         ]
     )
-    params = library.build_copilot_params(conf)
+    params = library.build_copilot_params(conf, tmp_path)
     assert params == {
         "formation": False,
         "use_sanity_potion": False,
@@ -56,9 +61,12 @@ def test_import_deduplicates_and_queue_preserves_order_raid_and_navigation(files
                 "is_raid": True,
                 "nav_name_override": "CE-6",
             },
-            {"filename": str(files / (info["id"] + ".json")), "is_raid": False},
         ],
     }
+    second = library.build_copilot_params(conf, tmp_path, index=1)
+    assert second["copilot_list"] == [
+        {"filename": str(files / (info["id"] + ".json")), "is_raid": False}
+    ]
     restored = Conf(
         **Conf(copilot=conf, maa_rg_enable=1, maa_long_task_type="copilot").model_dump()
     )
@@ -66,7 +74,19 @@ def test_import_deduplicates_and_queue_preserves_order_raid_and_navigation(files
     assert restored.copilot == conf
 
 
-def test_formation_parameters_only_forward_when_enabled(files):
+@pytest.mark.parametrize("difficulty", [0, 1, 2, 3])
+def test_import_and_existing_library_report_declared_difficulty(files, difficulty):
+    info = upload({**SCRIPT, "difficulty": difficulty})
+    assert info["difficulty"] == difficulty
+    assert library.list_scripts() == [info]
+
+
+def test_existing_script_without_difficulty_defaults_to_unspecified(files):
+    assert upload()["difficulty"] == 0
+    assert library.list_scripts()[0]["difficulty"] == 0
+
+
+def test_formation_parameters_only_forward_when_enabled(files, tmp_path):
     info = upload()
     conf = CopilotConf(
         scripts=[{"id": info["id"]}],
@@ -79,7 +99,7 @@ def test_formation_parameters_only_forward_when_enabled(files):
         support_unit_name=" 维什戴尔 ",
         user_additional=[{"name": "桃金娘", "skill": 1}, {"name": ""}],
     )
-    params = library.build_copilot_params(conf)
+    params = library.build_copilot_params(conf, tmp_path)
     assert params["formation_index"] == 4
     assert (
         params["use_sanity_potion"]
@@ -90,14 +110,14 @@ def test_formation_parameters_only_forward_when_enabled(files):
     assert params["support_unit_name"] == "维什戴尔"
     assert params["user_additional"] == [{"name": "桃金娘", "skill": 1}]
     conf.formation = False
-    assert set(library.build_copilot_params(conf)) == {
+    assert set(library.build_copilot_params(conf, tmp_path)) == {
         "copilot_list",
         "formation",
         "use_sanity_potion",
     }
     conf.formation = True
     conf.support_unit_usage = 1
-    assert "support_unit_name" not in library.build_copilot_params(conf)
+    assert "support_unit_name" not in library.build_copilot_params(conf, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -133,24 +153,24 @@ def test_oversized_and_exhausted_storage_preserve_existing_script(files, monkeyp
     before = path.read_bytes()
     with pytest.raises(ValueError):
         library.store_script(b" " * (library.MAX_SCRIPT_BYTES + 1))
-    monkeypatch.setattr(library, "MAX_SCRIPTS", 1)
+    monkeypatch.setattr(library, "MAX_TOTAL_BYTES", len(before))
     with pytest.raises(ValueError):
         upload({**SCRIPT, "stage_name": "CE-6"})
     assert path.read_bytes() == before
     assert upload()["id"] == info["id"]
 
 
-def test_missing_or_changed_script_fails_before_params_are_returned(files):
+def test_missing_or_changed_script_fails_before_params_are_returned(files, tmp_path):
     info = upload()
     conf = CopilotConf(scripts=[{"id": info["id"]}])
     library.script_path(info["id"]).write_text("{}")
     with pytest.raises(ValueError):
-        library.build_copilot_params(conf)
+        library.build_copilot_params(conf, tmp_path)
     library.script_path(info["id"]).unlink()
     with pytest.raises(OSError):
-        library.build_copilot_params(conf)
+        library.build_copilot_params(conf, tmp_path)
     with pytest.raises(ValueError):
-        library.build_copilot_params(CopilotConf())
+        library.build_copilot_params(CopilotConf(), tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -158,13 +178,20 @@ def test_missing_or_changed_script_fails_before_params_are_returned(files):
     [
         {"formation_index": 5},
         {"support_unit_usage": 4},
-        {"scripts": [{"id": "a" * 64}] * 33},
         {"user_additional": [{"name": "棘刺", "skill": 4}]},
     ],
 )
 def test_invalid_task_options_are_rejected(kwargs):
     with pytest.raises(ValidationError):
         CopilotConf(**kwargs)
+
+
+@pytest.mark.parametrize("kind", ["copilot", "sss", "paradox"])
+def test_saved_config_round_trips_large_script_queues(kind):
+    ids = [f"{i % 3:064x}" for i in range(100)]
+    conf = Conf.model_validate({kind: {"scripts": [{"id": id_} for id_ in ids]}})
+    restored = Conf.model_validate_json(conf.model_dump_json())
+    assert [entry.id for entry in getattr(restored, kind).scripts] == ids
 
 
 @pytest.fixture
@@ -190,14 +217,138 @@ def client(monkeypatch, files):
 def test_every_library_method_rejects_unauthenticated_work(
     client, monkeypatch, method, path, token
 ):
+    from arknights_mower.utils import config_backup
+
     calls = []
-    for name in ("get_path", "list_scripts", "store_script", "script_path"):
+    monkeypatch.setattr(
+        config_backup, "backup_entry_warning", lambda: calls.append("backup")
+    )
+    for name in (
+        "get_path",
+        "list_scripts",
+        "parse_script",
+        "store_parsed_script",
+        "script_path",
+    ):
         monkeypatch.setattr(library, name, lambda *a: calls.append(a))
     response = client.open(
         path, method=method, headers={} if token is None else {"token": token}
     )
     assert response.status_code == 403
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    "endpoint,script",
+    [
+        ("/maa-copilot", SCRIPT),
+        ("/maa-paradox", {"stage_name": "mem_test_1", "actions": []}),
+        (
+            "/sss-copilot",
+            {
+                "type": "SSS",
+                "stage_name": "SSS",
+                "tool_men": {},
+                "stages": [
+                    {
+                        "stage_name": "SSS-1",
+                        "draw_as_possible": True,
+                        "strategies": [],
+                        "actions": [],
+                    }
+                ],
+            },
+        ),
+    ],
+)
+def test_library_imports_and_lists_more_than_64_distinct_files(
+    client, monkeypatch, tmp_path, endpoint, script
+):
+    from arknights_mower.utils import config_backup
+
+    def instance_path(name):
+        return tmp_path / name.removeprefix("@app/")
+
+    monkeypatch.setattr(library, "get_path", instance_path)
+    monkeypatch.setattr(config_backup, "get_path", instance_path)
+    monkeypatch.setattr(
+        config_backup.config, "conf_path", instance_path("@app/config/conf.yml")
+    )
+    monkeypatch.setattr(config_backup, "MAX_ARCHIVE_ENTRIES", 70)
+    warning = MagicMock(wraps=config_backup.backup_entry_warning)
+    monkeypatch.setattr(config_backup, "backup_entry_warning", warning)
+    headers = {"token": "copilot-test-token"}
+    ids = set()
+    for index in range(65):
+        raw = json.dumps({**script, "doc": {"title": str(index)}}).encode()
+        response = client.post(
+            endpoint,
+            headers=headers,
+            data={"copilot": (io.BytesIO(raw), "script.json")},
+        )
+        assert response.status_code == 200
+        ids.add(response.get_json()["id"])
+    assert len(ids) == 65
+    warning.assert_not_called()
+    response = client.get(endpoint, headers=headers)
+    assert response.status_code == 200
+    assert "共需备份 65 个文件" in response.get_json()["backup_warning"]
+    assert [entry["id"] for entry in response.get_json()["scripts"]] == sorted(ids)
+
+
+def test_import_check_error_still_allows_saving_the_queue(
+    client, queue_config_path, monkeypatch
+):
+    import server
+    from arknights_mower.utils import maa_copilot_roster
+
+    def unavailable(data):
+        raise RuntimeError("roster unavailable")
+
+    monkeypatch.setattr(maa_copilot_roster, "check_copilot_roster", unavailable)
+    headers = {"token": "copilot-test-token"}
+    imported = client.post(
+        "/maa-copilot",
+        headers=headers,
+        data={"copilot": (io.BytesIO(json.dumps(SCRIPT).encode()), "copilot.json")},
+    )
+    assert imported.status_code == 200
+    info = imported.get_json()
+    assert info["roster_check"]["status"] == "unknown"
+    assert library.script_path(info["id"]).is_file()
+    response = client.patch(
+        "/conf", headers=headers, json={"copilot": {"scripts": [{"id": info["id"]}]}}
+    )
+    assert response.status_code == 200
+    assert server.config.conf.copilot.scripts[0].id == info["id"]
+
+
+def test_library_reloads_the_current_roster_for_existing_queue_items(
+    client, monkeypatch
+):
+    from arknights_mower.utils import maa_copilot_roster
+
+    results = [
+        {"status": "shortfall", "gaps": [], "can_borrow": True},
+        {"status": "ready", "gaps": [], "can_borrow": False},
+    ]
+    checker = MagicMock(side_effect=results)
+    monkeypatch.setattr(maa_copilot_roster, "check_copilot_roster", checker)
+    headers = {"token": "copilot-test-token"}
+    saved = client.post(
+        "/maa-copilot",
+        headers=headers,
+        data={"copilot": (io.BytesIO(json.dumps(SCRIPT).encode()), "copilot.json")},
+    ).get_json()
+    assert saved["roster_check"] == results[0]
+    current = client.get("/maa-copilot", headers=headers).get_json()["scripts"]
+    assert [(row["id"], row["roster_check"]) for row in current] == [
+        (saved["id"], results[1])
+    ]
+    assert (
+        checker.call_args_list[0].args[0]["opers"]
+        == checker.call_args_list[1].args[0]["opers"]
+    )
 
 
 def test_authorized_upload_list_and_delete_and_selected_guard(
@@ -217,6 +368,7 @@ def test_authorized_upload_list_and_delete_and_selected_guard(
     info = response.get_json()
     assert info["title"] == "离线作业"
     assert client.head("/maa-copilot", headers=headers).status_code == 200
+    assert "roster_check" in info
     assert client.get("/maa-copilot", headers=headers).get_json()["scripts"] == [info]
     server.config.conf = Conf(copilot={"scripts": [{"id": info["id"]}]})
     path = "/maa-copilot/" + info["id"]
@@ -227,6 +379,155 @@ def test_authorized_upload_list_and_delete_and_selected_guard(
     monkeypatch.setattr(server, "_maa_busy_response", lambda: None)
     assert client.delete(path, headers=headers).get_json() == {"ok": True}
     assert client.get("/maa-copilot", headers=headers).get_json() == {"scripts": []}
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+@pytest.mark.parametrize("token", [None, "invalid"])
+def test_queue_save_requires_token_before_reading_script_files(
+    client, monkeypatch, method, token
+):
+    read = MagicMock()
+    monkeypatch.setattr(library, "script_path", read)
+    response = client.open(
+        "/conf",
+        method=method,
+        headers={"token": token} if token else {},
+        json={"copilot": {"scripts": [{"id": "a" * 64}]}},
+    )
+    assert response.status_code == 403
+    read.assert_not_called()
+
+
+@pytest.fixture
+def queue_config_path(client, monkeypatch, tmp_path):
+    import server
+    from arknights_mower.utils import workshop_config
+    from arknights_mower.utils.config import weekly_plan_loader
+
+    def temp_path(name):
+        return tmp_path / name.removeprefix("@app/")
+
+    monkeypatch.setattr(library, "get_path", temp_path)
+    monkeypatch.setattr(workshop_config, "get_path", temp_path)
+    monkeypatch.setattr(weekly_plan_loader, "get_weekly_plan_manager", MagicMock())
+    conf_path = tmp_path / "conf.yaml"
+    monkeypatch.setattr(server.config, "conf_path", conf_path)
+    return conf_path
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+def test_queue_save_and_cross_client_script_deletion(client, queue_config_path, method):
+    import server
+
+    legacy = "f" * 64
+    server.config.conf = Conf(copilot={"scripts": [{"id": legacy}]})
+    server.config.save_conf()
+    original = queue_config_path.read_bytes()
+    deleted = upload()["id"]
+    kept = upload({**SCRIPT, "stage_name": "CE-6"})["id"]
+    headers = {"token": "copilot-test-token"}
+    other = server.app.test_client()
+    assert other.delete("/maa-copilot/" + deleted, headers=headers).status_code == 200
+
+    response = client.open(
+        "/conf",
+        method=method,
+        headers=headers,
+        json={
+            "copilot": {
+                "scripts": [{"id": id_} for id_ in [legacy, deleted, deleted, kept]]
+            },
+            "sss": {"scripts": [{"id": kept}]},
+            "paradox": {"scripts": [{"id": deleted}]},
+        },
+    )
+    assert response.status_code == 409
+    assert response.json["code"] == "copilot_scripts_missing"
+    assert response.json["missing_scripts"] == {
+        "copilot": [deleted],
+        "sss": [kept],
+        "paradox": [deleted],
+    }
+    assert queue_config_path.read_bytes() == original
+    assert [item.id for item in server.config.conf.copilot.scripts] == [legacy]
+
+    scripts = [{"id": kept}, {"id": legacy, "is_raid": True}]
+    response = client.open(
+        "/conf", method=method, headers=headers, json={"copilot": {"scripts": scripts}}
+    )
+    assert response.status_code == 200
+    assert [(item.id, item.is_raid) for item in server.config.conf.copilot.scripts] == [
+        (kept, False),
+        (legacy, True),
+    ]
+    assert other.delete("/maa-copilot/" + kept, headers=headers).status_code == 409
+    response = client.open(
+        "/conf", method=method, headers=headers, json={"copilot": {"scripts": []}}
+    )
+    assert response.status_code == 200
+    assert other.delete("/maa-copilot/" + kept, headers=headers).status_code == 200
+
+
+def test_delete_waits_for_inflight_queue_save(client, queue_config_path, monkeypatch):
+    import yaml
+    from flask import request
+    from yamlcore import CoreLoader
+
+    import server
+    from arknights_mower.utils.config import weekly_plan_loader
+
+    saving = threading.Event()
+    resume = threading.Event()
+    delete_blocked = threading.Event()
+
+    def get_active_plan_key():
+        saving.set()
+        assert resume.wait(10)
+        return ""
+
+    manager = weekly_plan_loader.get_weekly_plan_manager()
+    manager.get_active_plan_key.side_effect = get_active_plan_key
+    lock = server.backup_lock
+
+    def acquire():
+        if lock.acquire(blocking=False):
+            return True
+        if request.method == "DELETE":
+            delete_blocked.set()
+        return lock.acquire()
+
+    observed_lock = MagicMock(wraps=lock)
+    observed_lock.acquire.side_effect = acquire
+    observed_lock.__enter__.side_effect = lock.__enter__
+    observed_lock.__exit__.side_effect = lock.__exit__
+    monkeypatch.setattr(server, "backup_lock", observed_lock)
+    other = server.app.test_client()
+    script_id = upload()["id"]
+    scripts = [{"id": script_id, "is_raid": True}]
+    headers = {"token": "copilot-test-token"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        save = pool.submit(
+            client.patch,
+            "/conf",
+            headers=headers,
+            json={"copilot": {"scripts": scripts}},
+        )
+        try:
+            assert saving.wait(5)
+            delete = pool.submit(
+                other.delete, "/maa-copilot/" + script_id, headers=headers
+            )
+            assert delete_blocked.wait(5)
+            assert not delete.done()
+        finally:
+            resume.set()
+        assert save.result(timeout=5).status_code == 200
+        assert delete.result(timeout=5).status_code == 409
+
+    persisted = yaml.load(queue_config_path.read_text("utf-8"), Loader=CoreLoader)
+    assert persisted["copilot"]["scripts"] == scripts
+    assert server.config.conf.copilot.scripts[0].id == script_id
+    assert library.script_path(script_id).is_file()
 
 
 @pytest.fixture
@@ -282,6 +583,91 @@ def scheduler(monkeypatch, files, tmp_path):
     monkeypatch.setattr(base_schedule.config, "stop_maa", threading.Event())
     monkeypatch.setattr(base_schedule.config, "stop_mower", threading.Event())
     return solver
+
+
+def test_legacy_roster_setting_does_not_block_native_formation(scheduler, monkeypatch):
+    from arknights_mower.utils import mastery_recommendation
+
+    settings = base_schedule.config.conf.copilot.model_dump()
+    conf = CopilotConf(**settings, operbox_assist=True)
+    conf.formation = True
+    conf.support_unit_usage = 1
+    base_schedule.config.conf.copilot = conf
+    read_snapshot = MagicMock(side_effect=AssertionError("unexpected roster read"))
+    monkeypatch.setattr(mastery_recommendation, "get_cultivate_snapshot", read_snapshot)
+    scheduler.maa_plan_solver()
+    assert "operbox_assist" not in conf.model_dump()
+    read_snapshot.assert_not_called()
+    scheduler.MAA.get_version.assert_not_called()
+    params = scheduler.MAA.append_task.call_args.args[1]
+    assert "operbox_data_path" not in params
+    assert params["formation"] and params["support_unit_usage"] == 1
+    assert not params["ignore_requirements"]
+    scheduler.MAA.start.assert_called_once()
+
+
+@pytest.mark.parametrize("roster_wait", [True, False])
+@pytest.mark.parametrize("separate_settings_key", [True, False])
+def test_legacy_roster_wait_resumes_but_native_failure_remains_paused(
+    scheduler, roster_wait, separate_settings_key
+):
+    from arknights_mower.solvers import record
+
+    queue_pair()
+    settings = base_schedule.config.conf.copilot
+    legacy = {**settings.model_dump(), "operbox_assist": True}
+    old_key = hashlib.sha256(
+        json.dumps(legacy, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+    saved = {"key": old_key, "next": 1, "failed": True}
+    if separate_settings_key:
+        saved.update(key=library.queue_key(settings), settings_key=old_key)
+    if roster_wait:
+        saved["waiting_for_roster"] = True
+    record.save_maa_copilot_progress(saved)
+    assert record.copilot_item_statuses(settings, saved) == [
+        "completed",
+        "pending" if roster_wait else "failed",
+    ]
+    scheduler.maa_plan_solver()
+    migrated = record.load_maa_copilot_progress()
+    assert migrated["next"] == 1 and migrated["failed"] is not roster_wait
+    assert migrated["settings_key"] == library.run_key(settings)
+    assert "waiting_for_roster" not in migrated
+    if roster_wait:
+        scheduler.MAA.start.assert_called_once()
+        params = scheduler.MAA.append_task.call_args.args[1]
+        assert params["copilot_list"][0]["nav_name_override"] == "CE-6"
+    else:
+        scheduler.MAA.start.assert_not_called()
+
+
+@pytest.mark.parametrize("start_error", [False, True])
+def test_legacy_execution_copy_lives_until_maa_finishes(scheduler, start_error):
+    old = json.dumps(SCRIPT, ensure_ascii=False).encode()
+    old_id = hashlib.sha256(old).hexdigest()
+    path = library.script_path(old_id)
+    path.write_bytes(old)
+    conf = base_schedule.config.conf.copilot
+    conf.scripts[0].id = old_id
+    opened = []
+
+    def start():
+        entry = scheduler.MAA.append_task.call_args.args[1]["copilot_list"][0]
+        filename = Path(entry["filename"])
+        opened.append((filename, json.loads(filename.read_bytes())))
+        if start_error:
+            raise RuntimeError("作业启动失败")
+
+    scheduler.MAA.start.side_effect = start
+    scheduler.maa_plan_solver()
+    assert len(opened) == 1
+    filename, script = opened[0]
+    assert filename != path
+    assert script["opers"][0]["requirements"] == {"elite": 2}
+    assert not filename.parent.exists()
+    assert path.read_bytes() == old
+    assert conf.scripts[0].id == old_id
 
 
 def emit(solver, event, taskid, **kwargs):
@@ -547,7 +933,7 @@ def test_progress_write_failure_does_not_skip_maa_error_cleanup(scheduler, monke
     scheduler.MAA.append_task.side_effect = failure
     monkeypatch.setattr(
         base_schedule,
-        "save_maa_copilot_progress",
+        "finish_copilot_item",
         MagicMock(side_effect=OSError("disk full")),
     )
     scheduler.maa_plan_solver()
@@ -566,7 +952,7 @@ def test_callback_progress_write_failure_is_logged_and_callback_remains_readable
     scheduler.maa_callback = MaaCallbackLog()
     monkeypatch.setattr(
         base_schedule,
-        "save_maa_copilot_progress",
+        "finish_copilot_item",
         MagicMock(side_effect=OSError("disk full")),
     )
     emit(scheduler, 10002, 1)
@@ -585,6 +971,33 @@ def test_large_task_real_dispatch_has_no_daily_or_repeat_parameters(scheduler):
     assert scheduler.last_execution["maa"] is None
     scheduler.rest_until_next_task.assert_called_once()
     scheduler.append_maa_theme_task.assert_not_called()
+
+
+def test_idle_copilot_reads_only_the_current_queue_entry(scheduler):
+    queue_pair()
+    conf = base_schedule.config.conf.copilot
+    first, second = conf.scripts
+    raid = first.model_copy(update={"is_raid": True})
+    missing = second.model_copy(update={"id": "f" * 64})
+    conf.scripts = [second] * 98 + [raid, missing]
+    from arknights_mower.solvers import record
+
+    record.save_maa_copilot_progress({**scheduler._maa_copilot_run(conf), "next": 98})
+    scheduler.MAA.start.side_effect = lambda: emit(scheduler, 10002, 1)
+
+    scheduler.maa_plan_solver([])
+
+    scheduler.MAA.append_task.assert_called_once()
+    _, params = scheduler.MAA.append_task.call_args.args
+    assert params["copilot_list"] == [
+        {
+            "filename": str(library.script_path(raid.id)),
+            "is_raid": True,
+            "nav_name_override": "1-7",
+        }
+    ]
+    assert scheduler.maa_copilot_progress["next"] == 99
+    assert scheduler.maa_copilot_progress["failed"] is True
 
 
 def test_scheduled_preemption_stops_without_theme_restoration_or_lost_task(
@@ -712,6 +1125,56 @@ def test_navigation_target_uses_explicit_stage_and_supported_identifiers(
     assert library.copilot_navigation_target(item) == expected
 
 
+@pytest.mark.parametrize("incremental", [False, True])
+def test_copilot_dispatch_uses_map_code_for_internal_stage_id(
+    scheduler, tmp_path, monkeypatch, incremental
+):
+    conf = base_schedule.config.conf
+    installation = tmp_path / "maa"
+    conf.maa_path = str(installation)
+    monkeypatch.delenv("MOWER_ANDROID", raising=False)
+    monkeypatch.setattr(library, "storage_root", lambda _: tmp_path / "runtime")
+    root = tmp_path / "runtime/cache" if incremental else installation
+    maps = root / "resource/Arknights-Tile-Pos"
+    maps.mkdir(parents=True)
+    (maps / "overview.json").write_text(
+        json.dumps({"map": {"stageId": "act46side_ex08", "code": "OS-EX-8"}})
+    )
+    info = upload({**SCRIPT, "stage_name": "act46side_ex08"})
+    item = conf.copilot.scripts[0]
+    item.id = info["id"]
+    item.is_raid = True
+    scheduler.MAA.start.side_effect = lambda: emit(scheduler, 10002, 1)
+
+    scheduler.maa_plan_solver([])
+    base_schedule.NavigationSolver.return_value.run.assert_called_once()
+    assert (
+        base_schedule.NavigationSolver.return_value.run.call_args.args[0] == "OS-EX-8"
+    )
+    entry = scheduler.MAA.append_task.call_args.args[1]["copilot_list"][0]
+    assert (entry["nav_name_override"], entry["is_raid"]) == ("OS-EX-8", True)
+    item.nav_name_override = "1-7"
+    assert library.copilot_navigation_target(item) == "1-7"
+
+
+@pytest.mark.parametrize(
+    "stage,other,expected",
+    [("高空坠物", "RI-1", "2-5"), ("蔓延", "FC-TR-2", "1-2"), ("突围", "9-16", "0-11")],
+)
+def test_copilot_navigation_keeps_known_stage_with_duplicate_map_name(
+    files, tmp_path, monkeypatch, stage, other, expected
+):
+    monkeypatch.setattr(base_schedule.config.conf, "maa_path", str(tmp_path))
+    maps = tmp_path / "resource/Arknights-Tile-Pos"
+    maps.mkdir(parents=True)
+    (maps / "overview.json").write_text(
+        json.dumps({"map": {"name": stage, "code": other}})
+    )
+    info = upload({**SCRIPT, "stage_name": stage})
+    item = CopilotConf(scripts=[{"id": info["id"]}]).scripts[0]
+    assert library.copilot_navigation_target(item) == expected
+
+
 def test_unknown_internal_navigation_target_requires_stage_override(files):
     info = upload({**SCRIPT, "stage_name": "unmapped_internal_stage"})
     item = CopilotConf(scripts=[{"id": info["id"]}]).scripts[0]
@@ -719,34 +1182,250 @@ def test_unknown_internal_navigation_target_requires_stage_override(files):
         library.copilot_navigation_target(item)
 
 
-@pytest.mark.parametrize("failure", ["route", "wrong_page"])
-def test_copilot_does_not_start_without_confirmed_stage_map(scheduler, failure):
+@pytest.mark.parametrize("failure", ["route", "missing_detail"])
+def test_copilot_does_not_start_without_confirmed_stage_detail(scheduler, failure):
+    navigator = base_schedule.NavigationSolver.return_value
     if failure == "route":
-        base_schedule.NavigationSolver.return_value.run.return_value = False
+        navigator.run.return_value = False
     else:
-        scheduler.scene.side_effect = None
-        scheduler.scene.return_value = base_schedule.Scene.TERMINAL_MAIN
+        navigator.confirm_selected_stage.return_value = False
     scheduler.maa_plan_solver([])
+    navigator.back.assert_not_called()
     scheduler.MAA.append_task.assert_not_called()
     scheduler.MAA.start.assert_not_called()
     assert scheduler.maa_copilot_progress["failed"] is True
 
 
-def test_relay_copilot_library_methods():
-    from arknights_mower.utils.mower_relay.protocol import allowed_request
+@pytest.mark.parametrize("paradox", [False, True])
+def test_queue_dispatch_preserves_other_row_edits_during_execution(
+    scheduler, monkeypatch, paradox
+):
+    from arknights_mower.solvers import record
 
-    routes = {
-        "/sss-copilot": {"GET", "POST"},
-        "/maa-copilot": set(),
-        "/maa-paradox": set(),
-        "/other-copilot": set(),
-        "/sss-copilot/" + "a" * 64: set(),
-        "/maa-copilot/" + "a" * 64: set(),
-        "/maa-paradox/" + "a" * 64: set(),
-    }
-    for path, expected in routes.items():
-        assert {
-            method
-            for method in ("HEAD", "GET", "POST", "PUT", "PATCH", "DELETE")
-            if allowed_request(method, path)
-        } == expected
+    conf = base_schedule.config.conf
+    if paradox:
+        conf.maa_long_task_type = "paradox"
+        info = library.store_script(
+            b'{"stage_name":"mem_test_1","actions":[]}', paradox=True
+        )
+        settings = Conf(paradox={"scripts": [{"id": info["id"]}] * 3}).paradox
+        conf.paradox = settings
+        monkeypatch.setattr(scheduler, "to_operator_list", MagicMock(return_value=True))
+    else:
+        settings = conf.copilot
+        first = settings.scripts[0]
+        settings.scripts = [first, first.model_copy(update={"is_raid": True}), first]
+
+    key = library.queue_key(settings)
+    load = (
+        record.load_maa_paradox_progress
+        if paradox
+        else record.load_maa_copilot_progress
+    )
+
+    def change(index, expected, completed):
+        return record.set_copilot_item_completion(
+            settings, key, index, expected, completed, paradox=paradox
+        )
+
+    assert change(1, "pending", True)
+    indexes = []
+
+    def finish():
+        statuses = record.copilot_item_statuses(settings, load(), paradox=paradox)
+        index = statuses.index("running")
+        indexes.append(index)
+        assert not change(index, "pending", True)
+        if index == 2:
+            assert change(0, "completed", False)
+        if paradox:
+            assert scheduler.MAA.append_task.call_args.args[1]["list"][0]["id"] == index
+        else:
+            assert not scheduler.MAA.append_task.call_args.args[1]["copilot_list"][0][
+                "is_raid"
+            ]
+        scheduler.on_maa_callback(
+            10002,
+            json.dumps(
+                {
+                    "taskchain": "ParadoxCopilot" if paradox else "Copilot",
+                    "taskid": len(indexes),
+                }
+            ).encode(),
+            None,
+        )
+        return False
+
+    scheduler.MAA.running.side_effect = finish
+    scheduler.maa_plan_solver()
+    assert indexes == [0, 2, 0]
+    assert (
+        record.copilot_item_statuses(settings, load(), paradox=paradox)
+        == ["completed"] * 3
+    )
+    scheduler.maa_plan_solver()
+    assert scheduler.MAA.start.call_count == 3
+
+
+def _hold_copilot_claim(connection, tmp_path, settings):
+    from arknights_mower.solvers import record
+
+    record.get_path = lambda value: tmp_path / value[5:]
+    connection.send(
+        bool(
+            record.claim_copilot_item(
+                settings, library.queue_key(settings), "child-process"
+            )
+        )
+    )
+    connection.recv()
+
+
+def test_process_exit_releases_only_the_running_row(scheduler, tmp_path):
+    import multiprocessing
+
+    from arknights_mower.solvers import record
+
+    queue_pair()
+    settings = base_schedule.config.conf.copilot
+    key = library.queue_key(settings)
+    scheduler._maa_copilot_run(settings)
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    worker = ctx.Process(target=_hold_copilot_claim, args=(child, tmp_path, settings))
+    worker.start()
+    child.close()
+    try:
+        assert parent.poll(15) and parent.recv()
+        assert not record.set_copilot_item_completion(settings, key, 0, "pending", True)
+        assert record.set_copilot_item_completion(settings, key, 1, "pending", True)
+        assert record.claim_copilot_item(settings, key, "duplicate") is None
+    finally:
+        worker.terminate()
+        worker.join(5)
+        parent.close()
+    assert not worker.is_alive()
+    assert record.copilot_item_statuses(
+        settings, record.load_maa_copilot_progress()
+    ) == ["pending", "completed"]
+    scheduler.MAA.start.side_effect = lambda: emit(scheduler, 10002, 1)
+    scheduler.maa_plan_solver()
+    assert scheduler.MAA.start.call_count == 1
+    assert record.load_maa_copilot_progress()["next"] == 2
+
+
+def test_restoring_running_progress_does_not_restore_its_owner(scheduler):
+    from arknights_mower.solvers import record
+
+    settings = base_schedule.config.conf.copilot
+    key = scheduler._maa_copilot_run(settings)["key"]
+    backup = record.claim_copilot_item(settings, key, "original")
+    record.finish_copilot_item(key, "original", "stopped")
+    record.save_maa_copilot_progress(backup)
+    assert record.copilot_item_statuses(settings, backup) == ["pending"]
+    assert record.set_copilot_item_completion(settings, key, 0, "pending", True)
+    record.finish_copilot_item(key, "original", "failed")
+    assert record.copilot_item_statuses(
+        settings, record.load_maa_copilot_progress()
+    ) == ["completed"]
+
+
+def test_next_claim_uses_saved_copilot_options_and_keeps_its_failure(
+    client, queue_config_path, scheduler
+):
+    queue_pair()
+    base_schedule.config.conf.copilot.use_sanity_potion = True
+
+    def finish():
+        task_id = scheduler.MAA.append_task.call_count
+        if task_id == 1:
+            changed = client.patch(
+                "/conf",
+                headers={"token": "copilot-test-token"},
+                json={"copilot": {"use_sanity_potion": False, "formation": True}},
+            )
+            assert changed.status_code == 200
+        emit(scheduler, 10002 if task_id == 1 else 10000, task_id)
+        return False
+
+    scheduler.MAA.running.side_effect = finish
+    scheduler.maa_plan_solver()
+    scheduler.maa_plan_solver()
+    assert [
+        (call.args[1]["use_sanity_potion"], call.args[1]["formation"])
+        for call in scheduler.MAA.append_task.call_args_list
+    ] == [(True, False), (False, True)]
+
+
+@pytest.mark.parametrize("paradox", [False, True])
+def test_removing_next_item_during_execution_ends_old_queue(
+    client, queue_config_path, scheduler, monkeypatch, paradox
+):
+    config = base_schedule.config.conf
+    kind = "paradox" if paradox else "copilot"
+    if paradox:
+        config.maa_long_task_type = kind
+        items = [
+            library.store_script(
+                json.dumps({"stage_name": stage, "actions": []}).encode(), paradox=True
+            )
+            for stage in ("mem_test_1", "mem_other_2")
+        ]
+        config.paradox = Conf(
+            paradox={"scripts": [{"id": item["id"]} for item in items]}
+        ).paradox
+        monkeypatch.setattr(scheduler, "to_operator_list", MagicMock(return_value=True))
+    else:
+        queue_pair()
+    first = getattr(config, kind).scripts[0]
+
+    def finish():
+        task_id = scheduler.MAA.append_task.call_count
+        if task_id == 1:
+            changed = client.patch(
+                "/conf",
+                headers={"token": "copilot-test-token"},
+                json={kind: {"scripts": [first.model_dump()]}},
+            )
+            assert changed.status_code == 200
+        scheduler.on_maa_callback(
+            10002,
+            json.dumps(
+                {
+                    "taskchain": "ParadoxCopilot" if paradox else "Copilot",
+                    "taskid": task_id,
+                }
+            ).encode(),
+            None,
+        )
+        return False
+
+    scheduler.MAA.running.side_effect = finish
+    scheduler.maa_plan_solver()
+    scheduler.MAA.append_task.assert_called_once()
+    scheduler.maa_plan_solver()
+    assert scheduler.MAA.append_task.call_count == 2
+    params = scheduler.MAA.append_task.call_args.args[1]
+    row = params["list" if paradox else "copilot_list"][0]
+    assert Path(row["filename"]).stem == first.id
+
+
+def test_disabling_scheduled_large_tasks_prevents_the_next_claim(
+    client, queue_config_path, scheduler
+):
+    queue_pair()
+
+    def finish_first():
+        changed = client.patch(
+            "/conf",
+            headers={"token": "copilot-test-token"},
+            json={"maa_rg_enable": 0},
+        )
+        assert changed.status_code == 200
+        emit(scheduler, 10002, 1)
+        return False
+
+    scheduler.MAA.running.side_effect = finish_first
+    scheduler.maa_plan_solver()
+    scheduler.MAA.append_task.assert_called_once()
+    assert scheduler.maa_copilot_progress["next"] == 1

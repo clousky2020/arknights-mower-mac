@@ -1,97 +1,43 @@
 <script setup>
 import { publicAsset } from '@/utils/publicAsset'
-import { computed, inject, onMounted, ref } from 'vue'
+import { computed, inject, onMounted } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useMessage } from 'naive-ui'
 import { useConfigStore } from '@/stores/config'
-import { downloadCopilotScripts } from '@/utils/maaCopilotCode'
+import { appendCopilotScript, useCopilotLibrary } from '@/utils/maaCopilotCode'
 import MaaTaskStatus from '@/components/MaaTaskStatus.vue'
 
 const store = useConfigStore()
-const { sss } = storeToRefs(store)
+const configs = storeToRefs(store)
+const { sss } = configs
 const axios = inject('axios')
 const mobile = inject('mobile')
 const message = useMessage()
-const endpoint = `${import.meta.env.VITE_HTTP_URL || ''}/sss-copilot`
-const library = ref([])
-const selected = ref(null)
-const code = ref('')
-const loading = ref(false)
+const kind = 'sss'
+const {
+  backupWarning,
+  code,
+  canDelete,
+  delete_script,
+  download,
+  failures,
+  rosterReports,
+  library,
+  loading,
+  refresh,
+  selected,
+  upload
+} = useCopilotLibrary({ axios, configs, kind, message, store })
+const rosterIssues = computed(
+  () => rosterReports.value.filter((script) => script.roster_check.status !== 'ready').length
+)
+onMounted(refresh)
 const options = computed(() =>
   library.value.map((item) => ({ label: `${item.stage_name} · ${item.title}`, value: item.id }))
 )
-const selected_in_queue = computed(() =>
-  sss.value.scripts.some((item) => item.id === selected.value)
-)
-async function refresh() {
-  try {
-    library.value = (await axios.get(endpoint)).data.scripts
-  } catch (error) {
-    message.error(error.response?.data?.message || '读取作业失败')
-  }
-}
-onMounted(refresh)
-
 function add_script(id) {
-  if (!id || sss.value.scripts.length >= 32) return
-  sss.value.scripts.push({ id, type: 1, ec: 1, times: 1 })
-}
-async function upload_blob(blob) {
-  const form = new FormData()
-  form.append('copilot', blob)
-  const { data } = await axios.post(endpoint, form)
-  await refresh()
-  selected.value = data.id
-  add_script(data.id)
-  message.success('作业已导入并加入队列')
-}
-async function upload({ file, onFinish, onError }) {
-  loading.value = true
-  try {
-    await upload_blob(file.file)
-    onFinish()
-  } catch (error) {
-    message.error(error.response?.data?.message || '作业导入失败')
-    onError()
-  } finally {
-    loading.value = false
-  }
-}
-async function download() {
-  if (loading.value) return
-  loading.value = true
-  try {
-    const scripts = await downloadCopilotScripts(
-      axios,
-      code.value,
-      endpoint,
-      32 - sss.value.scripts.length
-    )
-    await refresh()
-    if (sss.value.scripts.length + scripts.length > 32) {
-      throw new Error('队列已变更且剩余容量不足。队列未改变，已入库作业可从已有作业中选择')
-    }
-    sss.value.scripts.push(...scripts.map(({ id }) => ({ id, type: 1, ec: 1, times: 1 })))
-    selected.value = scripts.at(-1).id
-    code.value = ''
-    message.success(`已导入 ${scripts.length} 份作业并加入队列`)
-  } catch (error) {
-    if (error.refreshLibrary) await refresh()
-    message.error(error.response?.data?.message || error.message || '作业下载失败，请检查网络代理')
-  } finally {
-    loading.value = false
-  }
-}
-async function delete_script() {
-  if (!selected.value || selected_in_queue.value) return
-  try {
-    await store.flush_config_saves()
-    await axios.delete(`${endpoint}/${selected.value}`)
-    selected.value = null
-    await refresh()
-  } catch (error) {
-    message.error(error.response?.data?.message || '删除作业失败')
-  }
+  if (!id) return
+  appendCopilotScript(configs, kind, { id })
 }
 function move(index, offset) {
   const scripts = [...sss.value.scripts]
@@ -145,10 +91,21 @@ async function restart_queue() {
             <n-button :disabled="loading">选择文件</n-button>
           </n-upload>
         </n-flex>
-        <n-text depth="3"
-          >仅支持保全派驻作业，也可使用 prts://s 开头的作业集按顺序追加队列。单个文件最多 1
-          MB；请提前在游戏中准备编队。</n-text
-        >
+        <n-text depth="3">
+          支持保全派驻作业。导入作业集（如
+          s123）时，普通作业和保全作业按顺序加入各自队列。单个文件最多 1
+          MB。请提前在游戏中准备编队。
+        </n-text>
+        <n-alert v-if="backupWarning" type="warning">{{ backupWarning }}</n-alert>
+        <n-text v-if="rosterIssues" type="warning">
+          本次导入的普通作业中，有 {{ rosterIssues }} 份需要核对练度，可在普通自动战斗队列查看详情。
+        </n-text>
+        <details v-if="failures.length">
+          <summary>导入结果 · {{ failures.length }} 份作业未加入队列</summary>
+          <ul>
+            <li v-for="failure in failures" :key="failure">{{ failure }}</li>
+          </ul>
+        </details>
       </n-flex>
     </n-form-item>
     <n-form-item label="已有作业">
@@ -161,12 +118,8 @@ async function restart_queue() {
           placeholder="选择已导入的作业"
         />
         <n-flex>
-          <n-button :disabled="!selected || sss.scripts.length >= 32" @click="add_script(selected)"
-            >加入队列</n-button
-          >
-          <n-button :disabled="!selected || selected_in_queue" @click="delete_script"
-            >删除未选作业</n-button
-          >
+          <n-button :disabled="!selected" @click="add_script(selected)">加入队列</n-button>
+          <n-button :disabled="!canDelete" @click="delete_script">删除未选作业</n-button>
         </n-flex>
       </n-flex>
     </n-form-item>
@@ -233,8 +186,7 @@ async function restart_queue() {
           </n-flex>
         </n-card>
         <n-text depth="3"
-          >按顺序执行，最多 32
-          项。每次完整通关一轮才计数，可为两处关卡分别添加作业和次数。中断后保留已完成轮数，当前轮交由
+          >按顺序执行。每次完整通关一轮才计数，可为两处关卡分别添加作业和次数。中断后保留已完成轮数，当前轮交由
           MAA
           从游戏现状接续。全部完成后停止，等待手动重跑；清缓存启动保留进度。修改队列、关卡、导能单元或次数会开启新一轮。未通关时暂停本队列，等待修改队列或手动重跑。</n-text
         >

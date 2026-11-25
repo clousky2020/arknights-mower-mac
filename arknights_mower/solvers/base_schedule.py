@@ -9,6 +9,7 @@ from collections import defaultdict, deque
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta
 from functools import wraps
+from tempfile import TemporaryDirectory
 from time import monotonic, perf_counter
 from typing import Literal, Optional
 from uuid import uuid4
@@ -55,23 +56,23 @@ from arknights_mower.solvers.navigation import NavigationSolver
 from arknights_mower.solvers.operation import OperationSolver
 from arknights_mower.solvers.reclamation_algorithm import ReclamationAlgorithm
 from arknights_mower.solvers.record import (
+    apply_copilot_result,
     apply_workshop_inventory,
     battle_inventory_active,
+    claim_copilot_item,
+    finish_copilot_item,
     get_inventory_counts,
     invalidate_workshop_inventory,
     load_maa_blackflow_progress,
-    load_maa_copilot_progress,
-    load_maa_paradox_progress,
     load_maa_sss_progress,
     maa_event_shop_completed,
     mark_maa_event_shop_complete,
+    prepare_copilot_progress,
     save_agent_action,
     save_current_state,
     save_exception,
     save_log,
     save_maa_blackflow_progress,
-    save_maa_copilot_progress,
-    save_maa_paradox_progress,
     save_maa_sss_progress,
     save_recycling_collection,
     update_recycling_operators,
@@ -180,7 +181,7 @@ from arknights_mower.utils.operators import (
     Operator,
     Operators,
 )
-from arknights_mower.utils.path import resolve_config_path
+from arknights_mower.utils.path import resolve_config_path, temporary_root
 from arknights_mower.utils.plan import RIGHT_SIDE_ROOM_CAPACITY
 from arknights_mower.utils.recognize import RecognizeError, Recognizer, Scene
 from arknights_mower.utils.replacement_check import (
@@ -830,6 +831,15 @@ class BaseSchedulerSolver(
         if remaining is None:
             return None
         return datetime.now() + timedelta(seconds=remaining)
+
+    @staticmethod
+    def _room_slot_distracted(gray, top):
+        # 只匹配心情下方的状态文字，排除头像上的同名提示和右侧倒计时。
+        status = gray[top + 132 : top + 174, 1470:1620]
+        template = loadres("infra_distracted", gray=True)
+        if status.shape[0] < template.shape[0] or status.shape[1] < template.shape[1]:
+            return False
+        return cv2.matchTemplate(status, template, cv2.TM_CCOEFF_NORMED).max() >= 0.95
 
     def read_operator_time(self, room, index, cord):
         """从采集时刻计算干员倒计时的终点。空值按非工作状态或心情耗尽处理。"""
@@ -19307,7 +19317,19 @@ class BaseSchedulerSolver(
                         or room.startswith("room_")
                     )
                 ):
-                    working_time = read_slot_time(i, _name)
+                    if self._room_slot_distracted(gray, slot_y[i][0]):
+                        sampled_at = (
+                            lower_captured_at
+                            if saved
+                            else self.recog.capture_started_at
+                        )
+                        working_time = (
+                            sampled_at
+                            if isinstance(sampled_at, datetime)
+                            else datetime.now()
+                        )
+                    else:
+                        working_time = read_slot_time(i, _name)
                     if after_roster:
                         self._check_room_roster_frame(room, after_roster, sampled=True)
                 elif isinstance(first_end, bool) and _mood >= 0 and _mood != 24:
@@ -22379,29 +22401,35 @@ class BaseSchedulerSolver(
             self.release_maa()
             self.recog.reset_after_external_control()
 
-    def _maa_copilot_run(self, conf):
-        from arknights_mower.utils.maa_copilot import queue_key, run_key
-
-        if not getattr(self, "_maa_copilot_progress_loaded", False):
-            self.maa_copilot_progress = load_maa_copilot_progress() or getattr(
-                self, "maa_copilot_progress", {}
-            )
+    def _maa_copilot_run(self, conf, *, paradox=False):
+        attr = "maa_paradox_progress" if paradox else "maa_copilot_progress"
+        pending_attr = "_unsaved_" + attr
+        if pending := getattr(self, pending_attr, None):
+            finish_copilot_item(*pending, paradox=paradox)
+            delattr(self, pending_attr)
+        fallback = {}
+        if not paradox and not getattr(self, "_maa_copilot_progress_loaded", False):
+            fallback = getattr(self, attr, {})
+        progress = prepare_copilot_progress(conf, fallback, paradox=paradox)
+        if not paradox:
             self._maa_copilot_progress_loaded = True
-        progress = self.maa_copilot_progress
-        previous = dict(progress)
-        key = queue_key(conf)
-        settings_key = run_key(conf)
-        # 兼容旧运行快照；新记录独立保存，不受清缓存启动影响。
-        if "settings_key" not in progress and progress.get("key") == settings_key:
-            progress.update(key=key, settings_key=settings_key)
-        if progress.get("key") != key:
-            progress.clear()
-            progress.update(key=key, next=0, failed=False, settings_key=settings_key)
-        elif progress.get("settings_key") != settings_key:
-            progress.update(failed=False, settings_key=settings_key)
-        if progress != previous:
-            save_maa_copilot_progress(progress)
+        setattr(self, attr, progress)
         return progress
+
+    def _finish_copilot_item(self, progress, token, outcome, *, paradox):
+        attr = "maa_paradox_progress" if paradox else "maa_copilot_progress"
+        pending_attr = "_unsaved_" + attr
+        result = (progress["key"], token, outcome)
+        try:
+            saved = finish_copilot_item(*result, paradox=paradox)
+        except Exception:
+            setattr(self, pending_attr, result)
+            apply_copilot_result(progress, *result)
+            raise
+        if saved is None:
+            return False
+        setattr(self, attr, saved)
+        return True
 
     def _maa_blackflow_run(self, conf):
         from arknights_mower.utils.maa_long_task import (
@@ -22444,17 +22472,6 @@ class BaseSchedulerSolver(
             task[1]["completed"] = True
             save_maa_blackflow_progress(task[1], boss=boss)
 
-    def _maa_paradox_run(self, conf):
-        from arknights_mower.utils.maa_copilot import queue_key
-
-        progress = load_maa_paradox_progress()
-        key = queue_key(conf)
-        if progress.get("key") != key:
-            progress = {"key": key, "next": 0, "failed": False}
-            save_maa_paradox_progress(progress)
-        self.maa_paradox_progress = progress
-        return progress
-
     def _record_maa_copilot_callback(self, msg, details, *, paradox=False):
         task_attr = "maa_paradox_task" if paradox else "maa_copilot_task"
         chain = "ParadoxCopilot" if paradox else "Copilot"
@@ -22470,24 +22487,23 @@ class BaseSchedulerSolver(
             return
         setattr(self, task_attr, None)
         progress = self.maa_paradox_progress if paradox else self.maa_copilot_progress
-        if progress.get("key") != task[1] or progress.get("next") != task[2]:
+        if progress.get("key") != task[1]:
+            return
+        outcome = {10002: "completed", 10000: "failed", 10004: "stopped"}[msg]
+        if not self._finish_copilot_item(progress, task[3], outcome, paradox=paradox):
             return
         if msg == 10002:
-            progress["next"] = task[2] + 1
+            self._completed_copilot_attempt = task[3]
             logger.info(
-                f"{name}队列已完成 {progress['next']} 项",
+                f"{name}队列第 {task[2] + 1} 项已完成",
                 extra={"log_group": "maa-integration"},
             )
         elif msg == 10000:
-            progress["failed"] = True
             logger.warning(
-                "%s作业失败，保留进度，等待修改队列或手动重新执行",
+                "%s作业失败，保留进度，等待修改作业或手动调整该项状态",
                 name,
                 extra={"log_group": "maa-integration"},
             )
-        else:
-            return
-        (save_maa_paradox_progress if paradox else save_maa_copilot_progress)(progress)
 
     def _maa_sss_run(self, conf):
         from arknights_mower.utils.maa_copilot import queue_key
@@ -23187,7 +23203,7 @@ class BaseSchedulerSolver(
         mall_action=None,
         outer_idle_loop=False,
     ):
-        with maa_control.execution():
+        with maa_control.execution(), ExitStack() as run_files:
             result = self._run_maa_plan(
                 tasks,
                 one_time,
@@ -23195,6 +23211,7 @@ class BaseSchedulerSolver(
                 long_task=long_task,
                 mall_action=mall_action,
                 outer_idle_loop=outer_idle_loop,
+                run_files=run_files,
             )
         # 正常休息已经离开 MAA 执行范围，唤醒故障仍交回设备恢复。
         if result is True and not manual and not outer_idle_loop:
@@ -23202,10 +23219,20 @@ class BaseSchedulerSolver(
         return result
 
     def _run_maa_plan(
-        self, tasks, one_time, *, manual, long_task, mall_action, outer_idle_loop
+        self,
+        tasks,
+        one_time,
+        *,
+        manual,
+        long_task,
+        mall_action,
+        outer_idle_loop,
+        run_files,
     ):
         """清日常"""
         copilot_run = None
+        copilot_dir = None
+        copilot_token = None
         copilot_conf = None
         paradox = False
         sss_run = None
@@ -23220,6 +23247,18 @@ class BaseSchedulerSolver(
                 resume_dorm_releases,
             )
 
+            def release_copilot_attempt():
+                if copilot_token is None:
+                    return
+                progress = (
+                    self.maa_paradox_progress if paradox else self.maa_copilot_progress
+                )
+                if progress.get("attempt", {}).get("token") == copilot_token:
+                    self._finish_copilot_item(
+                        progress, copilot_token, "released", paradox=paradox
+                    )
+
+            run_files.callback(release_copilot_attempt)
             running_long_task = False
             long_limit = datetime.now() + timedelta(hours=24)
 
@@ -23293,10 +23332,6 @@ class BaseSchedulerSolver(
                     extra={"log_group": "maa-integration"},
                 )
             else:
-                send_message("启动MAA", subject="准备启动 MAA")
-                self.back_to_index()
-                # 任务及参数请参考 docs/集成文档.md
-                self.initialize_maa()
                 if tasks == "All":
                     tasks = ["StartUp"]
                     if getattr(
@@ -23321,6 +23356,21 @@ class BaseSchedulerSolver(
                     ):
                         tasks.append("Mall")
                     tasks.append("Award")
+                if "Fight" in tasks and not one_time:
+                    from arknights_mower.solvers.event_rerun import run_event_rerun
+
+                    if run_event_rerun(self, deadline) is not None:
+                        if (
+                            config.maintenance_recheck.is_set()
+                            or (deadline() - datetime.now()).total_seconds() < 300
+                        ):
+                            return False if manual else None
+                        if (refresh := self._maa_refresh_deadline()) is not None:
+                            return defer_refresh(refresh)
+                send_message("启动MAA", subject="准备启动 MAA")
+                self.back_to_index()
+                # 任务及参数请参考 docs/集成文档.md
+                self.initialize_maa()
                 for maa_task in tasks:
                     if mall_action:
                         self.append_maa_task(maa_task, mall_action=mall_action)
@@ -23445,12 +23495,11 @@ class BaseSchedulerSolver(
                 if blackflow_run.get("completed") is True:
                     selected_long = None
             if selected_long in ("copilot", "paradox"):
-                copilot_conf = conf.paradox if paradox else conf.copilot
-                copilot_run = (
-                    self._maa_paradox_run(copilot_conf)
-                    if paradox
-                    else self._maa_copilot_run(copilot_conf)
-                )
+                from arknights_mower.utils.config_backup import backup_lock
+
+                with backup_lock:
+                    copilot_conf = getattr(config.conf, selected_long)
+                    copilot_run = self._maa_copilot_run(copilot_conf, paradox=paradox)
             if selected_long == "sss":
                 sss_run = self._maa_sss_run(conf.sss)
             if (
@@ -23477,6 +23526,30 @@ class BaseSchedulerSolver(
                         break
                     if (refresh := self._maa_refresh_deadline()) is not None:
                         return defer_refresh(refresh)
+                    if copilot_run is not None:
+                        token = uuid4().hex
+                        with backup_lock:
+                            conf = config.conf
+                            if not manual:
+                                current_long, cutoff, _ = long_task_schedule(
+                                    conf, datetime.now()
+                                )
+                                if current_long != selected_long:
+                                    break
+                                long_limit = min(long_limit, cutoff)
+                            copilot_conf = getattr(conf, selected_long)
+                            claim = claim_copilot_item(
+                                copilot_conf, copilot_run["key"], token, paradox=paradox
+                            )
+                        if claim is None:
+                            break
+                        copilot_token = token
+                        copilot_run = claim
+                        copilot_index = claim["next"]
+                        if paradox:
+                            self.maa_paradox_progress = claim
+                        else:
+                            self.maa_copilot_progress = claim
                     self.release_maa()
                     if not paradox:
                         self.initialize_maa()
@@ -23519,21 +23592,18 @@ class BaseSchedulerSolver(
                                         )
 
                                         target = copilot_navigation_target(
-                                            copilot_conf.scripts[copilot_run["next"]]
+                                            copilot_conf.scripts[copilot_index]
                                         )
-                                        ready = NavigationSolver(
+                                        navigator = NavigationSolver(
                                             self.device, self.recog
-                                        ).run(target)
+                                        )
+                                        ready = navigator.run(target)
                                         navigation_remaining()
                                         if ready:
-                                            self.recog.update()
-                                            self.scene_graph_navigation(
-                                                Scene.OPERATOR_CHOOSE_LEVEL
-                                            )
-                                            ready = (
-                                                self.scene()
-                                                == Scene.OPERATOR_CHOOSE_LEVEL
-                                            )
+                                            ready = navigator.confirm_selected_stage()
+                                        if ready:
+                                            navigation_remaining()
+                                            navigator.back()
                                     else:
                                         ready = self.scene() == Scene.TERMINAL_MAIN
                                 navigation_remaining()
@@ -23544,7 +23614,7 @@ class BaseSchedulerSolver(
                                         )
                                     if selected_long == "copilot":
                                         raise ValueError(
-                                            "未确认作业关卡地图，请检查导航关卡名与 Mower AI 配置"
+                                            "未确认作业关卡详情，请检查导航关卡名与 Mower AI 配置"
                                         )
                                     raise ValueError(
                                         "未确认终端首页，未启动 MAA 大型任务"
@@ -23779,16 +23849,22 @@ class BaseSchedulerSolver(
                             build_paradox_params,
                         )
 
-                        copilot_index = copilot_run["next"]
                         if paradox:
                             params = build_paradox_params(
                                 copilot_conf.scripts[copilot_index], copilot_index
                             )
                         else:
-                            params = build_copilot_params(copilot_conf)
-                            params["copilot_list"] = [
-                                params["copilot_list"][copilot_index]
-                            ]
+                            if copilot_dir is None:
+                                copilot_dir = pathlib.Path(
+                                    run_files.enter_context(
+                                        TemporaryDirectory(
+                                            dir=temporary_root(), prefix="copilot-"
+                                        )
+                                    )
+                                )
+                            params = build_copilot_params(
+                                copilot_conf, copilot_dir, index=copilot_index
+                            )
                             params["copilot_list"][0]["nav_name_override"] = target
                         if not large_task_start_allowed():
                             break
@@ -23800,7 +23876,7 @@ class BaseSchedulerSolver(
                         setattr(
                             self,
                             "maa_paradox_task" if paradox else "maa_copilot_task",
-                            (task_id, copilot_run["key"], copilot_index),
+                            (task_id, copilot_run["key"], copilot_index, copilot_token),
                         )
                     elif selected_long == "sss":
                         from arknights_mower.utils.maa_sss import build_sss_params
@@ -23868,10 +23944,9 @@ class BaseSchedulerSolver(
                         raise MowerExit
                     self.recog.reset_after_external_control()
                     more_copilot = (
-                        copilot_run is not None
-                        and copilot_run["next"] == copilot_index + 1
-                        and not copilot_run["failed"]
-                        and copilot_run["next"] < len(copilot_conf.scripts)
+                        copilot_token is not None
+                        and copilot_token
+                        == getattr(self, "_completed_copilot_attempt", None)
                     )
                     more_sss = (
                         sss_run is not None
@@ -23933,14 +24008,11 @@ class BaseSchedulerSolver(
                         "保存 MAA 保全派驻进度失败",
                         extra={"log_group": "maa-integration"},
                     )
-            if copilot_run is not None:
-                copilot_run["failed"] = True
+            if copilot_token is not None:
                 try:
-                    (
-                        save_maa_paradox_progress
-                        if paradox
-                        else save_maa_copilot_progress
-                    )(copilot_run)
+                    self._finish_copilot_item(
+                        copilot_run, copilot_token, "failed", paradox=paradox
+                    )
                 except Exception:
                     logger.exception(
                         "保存 MAA 自动战斗作业进度失败",

@@ -25,14 +25,15 @@ import Clue from '@/components/Clue.vue'
 import MaaWeekly from '@/components/MaaWeekly.vue'
 import LongTasks from '@/components/LongTasks.vue'
 import SKLand from '@/components/SKLand.vue'
-import YituliuSyncSettings from '@/components/YituliuSyncSettings.vue'
+import DeferredSettingsPanel from '@/components/DeferredSettingsPanel.vue'
 import Depotswitch from '@/components/Depotswitch.vue'
-import IncomeSettings from '@/components/IncomeSettings.vue'
-import MaaBasic from '@/components/MaaBasic.vue'
 import TrustSettings from '@/components/TrustSettings.vue'
 import '@/styles/settings.css'
 
 defineOptions({ name: 'TaskSettingsPanels' })
+const loadYituliu = () => import('@/components/YituliuSyncSettings.vue')
+const loadIncome = () => import('@/components/IncomeSettings.vue')
+const loadMaaBasic = () => import('@/components/MaaBasic.vue')
 const props = defineProps({
   active: { type: String, default: '' }
 })
@@ -827,19 +828,24 @@ const idleOptions = computed(() => [
 
     <section data-task-editor="accounts">
       <div class="settings-card-grid">
-        <YituliuSyncSettings />
+        <DeferredSettingsPanel :load="loadYituliu" title="一图流同步设置" />
       </div>
     </section>
 
     <section data-task-editor="accounts">
       <div class="settings-card-grid">
-        <div class="settings-card-wide"><IncomeSettings /></div>
+        <DeferredSettingsPanel
+          id="income-settings"
+          class="settings-card-wide"
+          :load="loadIncome"
+          title="材料价值与基报算法"
+        />
       </div>
     </section>
 
     <section id="task-maa" data-task-editor="maa">
       <div class="settings-card-grid">
-        <div class="settings-card-wide"><MaaBasic /></div>
+        <DeferredSettingsPanel class="settings-card-wide" :load="loadMaaBasic" title="MAA 核心" />
       </div>
     </section>
     <MowerSettings />
@@ -855,7 +861,7 @@ const idleOptions = computed(() => [
 }
 
 .task-settings-panels {
-  --settings-radius: 12px;
+  --settings-radius: calc(12px * var(--mower-corner-scale));
   --settings-card-border: var(--mower-border);
   --settings-control-width: 440px;
   --settings-number-width: 180px;
@@ -976,7 +982,8 @@ const idleOptions = computed(() => [
   width: 100%;
   max-width: 100%;
   overflow-x: auto;
-  border-radius: 8px;
+  border-radius: calc(8px * var(--mower-corner-scale));
+  corner-shape: var(--mower-corner-shape);
 }
 
 .task-waiting-scroll:focus-visible {
@@ -1068,7 +1075,8 @@ const idleOptions = computed(() => [
   box-sizing: border-box;
   margin: 0;
   border: 1px solid var(--settings-card-border, var(--mower-border));
-  border-radius: 10px;
+  border-radius: calc(10px * var(--mower-corner-scale));
+  corner-shape: var(--mower-corner-shape);
   box-shadow: none;
   background: var(--mower-surface);
   transition:

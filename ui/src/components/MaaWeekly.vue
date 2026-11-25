@@ -3,7 +3,8 @@ defineProps({ showEnable: { type: Boolean, default: true } })
 import { storeToRefs } from 'pinia'
 import { NTag, NCheckbox } from 'naive-ui'
 import axios from 'axios'
-import { computed, h, inject, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, h, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { onFirstPanelVisit } from '@/composables/firstPanelVisit'
 import { useConfigStore } from '@/stores/config'
 import { useResourceVersionStore } from '@/stores/resourceVersion'
 import { useGameDay } from '@/composables/gameWeekday'
@@ -18,6 +19,7 @@ import {
   reorderWeeklyPlanStages,
   setStageForWeekday
 } from '@/utils/maa_weekly_plan'
+import EventRerun from './EventRerun.vue'
 import MaaWeeklyTable from './MaaWeeklyTable.vue'
 import MaaStageInventory from './MaaStageInventory.vue'
 import WeeklyPlanSelector from './WeeklyPlanSelector.vue'
@@ -27,6 +29,7 @@ const {
   maa_weekly_plan,
   filterStageByAvailability,
   stage_plan_enable,
+  event_rerun,
   stage_plan_runner,
   medicine_expire_days,
   medicine_use_all_date,
@@ -66,8 +69,14 @@ async function loadLatestActivityStages() {
   }
 }
 
-onMounted(loadLatestActivityStages)
-watch(() => resourceVersion.info.current_version, loadLatestActivityStages)
+const panel = ref(null)
+const { visited } = onFirstPanelVisit(panel, loadLatestActivityStages)
+watch(
+  () => resourceVersion.info.current_version,
+  () => {
+    if (visited.value) void loadLatestActivityStages()
+  }
+)
 
 const copyDialogVisible = ref(false)
 const copyStageValue = ref('')
@@ -281,7 +290,7 @@ function cancelCopyDialogLongPress() {
 </script>
 
 <template>
-  <n-card class="maa-weekly">
+  <n-card ref="panel" class="maa-weekly">
     <template #header>
       <n-checkbox v-if="showEnable" v-model:checked="stage_plan_enable" aria-label="启用周计划">
         <div class="card-title">刷理智周计划</div>
@@ -323,6 +332,19 @@ function cancelCopyDialogLongPress() {
     >
       <n-form-item :show-label="false">
         <n-flex vertical :size="8">
+          <n-flex align="center">
+            <n-checkbox v-model:checked="event_rerun.enabled" :disabled="!stage_plan_enable">
+              优先刷复刻SS活动普通战斗关（每关一次）
+            </n-checkbox>
+            <n-checkbox
+              v-if="event_rerun.enabled"
+              v-model:checked="event_rerun.use_sanity_potion"
+              :disabled="!stage_plan_enable"
+            >
+              复刻关允许使用理智药
+            </n-checkbox>
+          </n-flex>
+          <EventRerun v-if="stage_plan_enable && event_rerun.enabled" />
           <n-flex align="center">
             <span>执行方式</span>
             <n-radio-group v-model:value="stage_plan_runner" :disabled="!stage_plan_enable">
@@ -656,11 +678,13 @@ function cancelCopyDialogLongPress() {
   justify-content: center;
   min-width: 48px;
   padding: 4px 10px;
-  border-radius: 8px;
+  border-radius: calc(8px * var(--mower-corner-scale));
+  corner-shape: var(--mower-corner-shape);
 }
 
 .today-pill {
-  border-radius: 8px;
+  border-radius: calc(8px * var(--mower-corner-scale));
+  corner-shape: var(--mower-corner-shape);
   border: 1px solid #d03050;
   color: #d03050;
   background: rgba(208, 48, 80, 0.05);

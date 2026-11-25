@@ -84,6 +84,40 @@ def test_task_route_accepts_each_type_clears_roster_and_wakes(
 
 
 @pytest.mark.parametrize(
+    "task_type,selection",
+    [
+        ("手动作业 (MAA)", {"mode": "list", "scripts": [{"id": "a" * 64}]}),
+        ("manual_copilot", {"mode": "single", "id": "a" * 64, "loop_times": 1}),
+    ],
+)
+def test_retired_manual_copilot_is_rejected_without_queueing(
+    manual, monkeypatch, task_type, selection
+):
+    from arknights_mower.views import task as route
+
+    app = Flask(__name__)
+    app.token = "test-token"
+    app.register_blueprint(route.task_bp)
+    monkeypatch.setattr(route, "mower_thread", Mock(is_alive=lambda: True))
+    body = {
+        "task": {
+            "time": "2026-10-01T02:00:00.000Z",
+            "task_type": task_type,
+            "plan": {},
+            "meta_data": "",
+            "copilot": selection,
+        }
+    }
+    client = app.test_client()
+    assert client.post("/task", json=body).status_code == 403
+    result = client.post("/task", json=body, headers={"token": "test-token"})
+    assert result.status_code == 400
+    assert "手动作业已移除" in result.get_json()["message"]
+    assert not manual.solver.tasks
+    assert not manual.module.config.wake_scheduler.is_set()
+
+
+@pytest.mark.parametrize(
     "kind, module, name",
     [
         (TaskTypes.RECRUIT, "recruit", "RecruitSolver"),

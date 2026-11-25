@@ -25,7 +25,9 @@
         <div class="plan-head__main">
           <span class="gp-kicker">Growth plan</span>
           <h2 class="plan-head__title">养成计划</h2>
-          <p class="plan-head__sub">拖动排序；保存后同步到专精优先级与材料合成。</p>
+          <p class="plan-head__sub">
+            拖动排序并保存，更新专精优先级和备料顺序。材料优先分配给排在前面的计划。
+          </p>
         </div>
         <div class="plan-head__stats">
           <span class="gp-mono">{{ draftItems.length }} 项</span>
@@ -168,7 +170,7 @@
                     <em>{{ projectText(item).name }}</em>
                   </span>
                   <span
-                    class="plan-row__status"
+                    class="plan-row__status plan-row__status--project"
                     :class="{ 'is-waiting': item.status === 'waiting' }"
                   >
                     <template v-if="projectText(item).target"
@@ -610,7 +612,8 @@ defineExpose({ open })
 .plan-trigger__count {
   margin-left: 6px;
   padding: 0 5px;
-  border-radius: 4px;
+  border-radius: calc(4px * var(--mower-corner-scale));
+  corner-shape: var(--mower-corner-shape);
   background: var(--gp-surface-3);
   color: var(--gp-muted);
   font-size: 10px;
@@ -658,7 +661,8 @@ defineExpose({ open })
   flex-direction: column;
   gap: 8px;
   padding: 12px 14px;
-  border-radius: 14px;
+  border-radius: calc(14px * var(--mower-corner-scale));
+  corner-shape: var(--mower-corner-shape);
   background: var(--gp-accent-block);
 }
 
@@ -734,7 +738,8 @@ defineExpose({ open })
   gap: 10px;
   min-height: 56px;
   padding: 7px 8px;
-  border-radius: 10px;
+  border-radius: calc(10px * var(--mower-corner-scale));
+  corner-shape: var(--mower-corner-shape);
   background: var(--gp-surface-2);
 }
 
@@ -794,6 +799,11 @@ defineExpose({ open })
   white-space: nowrap;
 }
 
+.plan-row__status--project {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .plan-row__status.is-waiting {
   color: var(--gp-warn);
 }
@@ -838,7 +848,8 @@ defineExpose({ open })
   align-items: flex-start;
   gap: 4px;
   padding: 28px 16px;
-  border-radius: 12px;
+  border-radius: calc(12px * var(--mower-corner-scale));
+  corner-shape: var(--mower-corner-shape);
   background: var(--gp-surface-2);
 }
 
