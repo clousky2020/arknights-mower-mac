@@ -387,7 +387,14 @@ def test_mood_patrol_updates_one_facility_observation(
 
     instance.scene_graph_navigation = MagicMock(side_effect=return_to_room)
     instance.back = MagicMock(side_effect=return_to_room)
-    instance.detect_room = MagicMock(side_effect=lambda: room if in_room else "")
+    instance.detect_room = MagicMock(
+        side_effect=lambda: (
+            room
+            if in_room
+            or (facility == "manufacture" and instance._wait_drone_interface.called)
+            else ""
+        )
+    )
     instance._can_refresh_idle_dorm_search = MagicMock(return_value=False)
     instance.turn_on_room_detail = MagicMock()
     instance.wait_product_complete = MagicMock()
@@ -397,9 +404,7 @@ def test_mood_patrol_updates_one_facility_observation(
     instance.read_screen = MagicMock(return_value=name)
 
     def measure(_):
-        assert instance._wait_drone_interface.call_count == (
-            0 if panel == "open" else 1
-        )
+        instance._wait_drone_interface.assert_not_called()
         assert [
             record.log_event["phase"]
             for record in records(caplog, logging.INFO)
@@ -425,8 +430,8 @@ def test_mood_patrol_updates_one_facility_observation(
     assert start.log_event["id"] == end.log_event["id"]
     parent = {"type": "facility-observation", "id": start.log_event["id"]}
     assert start.log_parent == end.log_parent == parent
-    interrupted_before_order = panel == "open" and outcome == "interrupted"
-    if interrupted_before_order:
+    interrupted_before_product = outcome == "interrupted"
+    if interrupted_before_product:
         assert navigation == []
         instance._wait_drone_interface.assert_not_called()
     else:
@@ -444,14 +449,14 @@ def test_mood_patrol_updates_one_facility_observation(
     state = (
         f"{subject}未确认" if outcome == "unknown_product" else f"{subject}为{reading}"
     )
-    initial_state = f"{subject}待确认" if panel == "open" else state
-    assert start.getMessage() == f"{room_label}：{initial_state}，正在读取干员心情"
+    initial_state = "产物待确认，" if facility == "manufacture" else ""
+    assert start.getMessage() == f"{room_label}：{initial_state}正在读取干员心情"
     expected_detail = {
         "cached_mood": f"[[operator:{name}]]（心情未实读）",
         "interrupted": "干员心情读取未完成",
     }.get(outcome, f"[[operator:{name}]]（心情16.124）")
-    final_state = initial_state if interrupted_before_order else state
-    assert end.getMessage() == f"{room_label}：{final_state}，{expected_detail}"
+    final_state = initial_state if interrupted_before_product else f"{state}，"
+    assert end.getMessage() == f"{room_label}：{final_state}{expected_detail}"
     assert end.log_event["phase"] == (
         "failed" if outcome == "interrupted" else "completed"
     )
@@ -462,14 +467,14 @@ def test_mood_patrol_updates_one_facility_observation(
     )
     assert instance.op_data.facility_states[room]["product"] == (
         previous
-        if outcome == "unknown_product" or interrupted_before_order
+        if outcome == "unknown_product" or interrupted_before_product
         else observed
     )
     if outcome == "cached_mood":
         instance.read_accurate_mood.assert_not_called()
     instance._work_room_panel.assert_called_once_with(room)
     assert instance._visible_manufacture_product.call_count == (
-        1 if facility == "manufacture" and panel else 0
+        1 if facility == "manufacture" and not interrupted_before_product else 0
     )
 
 
@@ -477,24 +482,32 @@ def test_mood_patrol_updates_one_facility_observation(
     ("visible", "next_frame"),
     [("exp3", None), (None, None), (None, "same_room"), (None, "wrong_room")],
 )
-def test_staffing_reads_room_product_once_before_using_factory_detail(
-    monkeypatch, visible, next_frame
+@pytest.mark.parametrize(
+    "task_type", [base.TaskTypes.SELF_CORRECTION, base.TaskTypes.NOT_SPECIFIC]
+)
+@pytest.mark.parametrize("panel", ["open", "closed"])
+def test_staffing_skips_even_visible_product_in_an_empty_factory(
+    monkeypatch, visible, next_frame, task_type, panel
 ):
     monkeypatch.setattr(config, "conf", config.Conf(product_switching={"enable": True}))
     room, plan = product_plan()
     solver = object.__new__(base.BaseSchedulerSolver)
-    solver.task = SimpleNamespace(type=base.TaskTypes.SELF_CORRECTION)
+    solver.task = SimpleNamespace(type=task_type)
     solver.tasks = []
     solver.op_data = Operators(plan)
     solver.recog = SimpleNamespace(gray=MagicMock(), capture_started_at=1)
     events = []
+
+    def visible_product():
+        events.append("label")
+        return visible
 
     def observe_panel(target):
         assert target == room
         events.append("panel")
         if solver.recog.capture_started_at == 2 and next_frame == "wrong_room":
             raise base.RecognizeError("房号不符")
-        return "open"
+        return panel if len(events) == 1 else "open"
 
     def find(resource, **kwargs):
         if resource == "infra_no_operator":
@@ -505,7 +518,7 @@ def test_staffing_reads_room_product_once_before_using_factory_detail(
         return resource == "arrange_check_in"
 
     solver._work_room_panel = MagicMock(side_effect=observe_panel)
-    solver._visible_manufacture_product = MagicMock(return_value=visible)
+    solver._visible_manufacture_product = MagicMock(side_effect=visible_product)
     solver.detect_room_type = MagicMock(return_value="制造站")
     solver.detect_room = MagicMock(return_value=room)
     solver._can_refresh_idle_dorm_search = MagicMock(return_value=False)
@@ -523,19 +536,83 @@ def test_staffing_reads_room_product_once_before_using_factory_detail(
             solver.get_agent_from_room(room, observed_facilities=observed)
         assert events == ["panel", "slot", "panel"]
         assert observed == set()
+        solver._visible_manufacture_product.assert_not_called()
     else:
         result = solver.get_agent_from_room(room, observed_facilities=observed)
         assert [item["agent"] for item in result] == [""]
         expected = ["panel", "slot"]
         if next_frame:
             expected.append("panel")
-        if not visible:
-            expected.append("detail")
         assert events == expected
-        assert observed == {room}
-        assert solver.op_data.facility_product(room) == "exp3"
-    solver._visible_manufacture_product.assert_called_once_with()
+        assert observed == set()
+        assert solver.op_data.facility_states[room]["product"] is None
+        solver._wait_drone_interface.assert_not_called()
+        solver._visible_manufacture_product.assert_not_called()
     solver.detect_room_type.assert_called_once_with()
+
+
+@pytest.mark.parametrize("panel", ["open", "closed"])
+@pytest.mark.parametrize("level", [1, 3])
+def test_mood_patrol_skips_order_type_for_empty_trade_room(
+    monkeypatch, caplog, panel, level
+):
+    monkeypatch.setattr(config, "conf", config.Conf(product_switching={"enable": True}))
+    room, plan = trade_plan()
+    slots = plan["default_plan"].plan[room]
+    slots.extend([slots[0]] * (level - 1))
+    solver = object.__new__(base.BaseSchedulerSolver)
+    solver.task = None
+    solver.op_data = Operators(plan)
+    solver.op_data.facility_levels[room] = level
+    if level == 1:
+        solver.op_data.products.clear()
+    solver.recog = SimpleNamespace(gray=None)
+    solver.detect_room_type = MagicMock(return_value="贸易站")
+    solver._work_room_panel = MagicMock(return_value=panel)
+    solver._can_refresh_idle_dorm_search = MagicMock(return_value=False)
+    solver.turn_on_room_detail = MagicMock()
+    solver.wait_product_complete = MagicMock()
+    solver.find = MagicMock(side_effect=lambda name, **_: name == "infra_no_operator")
+    solver._observed_trade_level = MagicMock(return_value=level)
+    solver._wait_drone_interface = MagicMock()
+    solver._read_trade_product_card = MagicMock(return_value=("orundum", True))
+    solver.scene_graph_navigation = MagicMock()
+    caplog.set_level(logging.INFO)
+
+    assert [slot["agent"] for slot in solver._read_room_mood(room)] == [""] * level
+
+    assert room in solver._confirmed_empty_work_rooms
+    assert solver.op_data.facility_states[room]["product"] is None
+    solver._observed_trade_level.assert_not_called()
+    solver._wait_drone_interface.assert_not_called()
+    solver._read_trade_product_card.assert_not_called()
+    assert "订单类型" not in caplog.text
+    assert "无人进驻，跳过订单读取" in caplog.text
+
+
+@pytest.mark.parametrize("occupancy", [(1, 1), (2, 2), (1, 3), None])
+def test_verified_trade_capacity_controls_strategy_read(monkeypatch, occupancy):
+    monkeypatch.setattr(config, "conf", config.Conf(product_switching={"enable": True}))
+    monkeypatch.setattr(base, "read_room_occupancy", lambda _: occupancy)
+    room, plan = product_plan()
+    solver = object.__new__(base.BaseSchedulerSolver)
+    solver.task = None
+    solver.op_data = Operators(plan)
+    solver.recog = SimpleNamespace(gray=None)
+    solver._work_room_panel = MagicMock(return_value="open")
+    solver.detect_room_type = MagicMock(return_value="贸易站")
+    solver._read_trade_product_card = MagicMock(return_value=("orundum", True))
+    solver._wait_drone_interface = MagicMock()
+    solver.scene_graph_navigation = MagicMock()
+    fixed_strategy = occupancy is not None and occupancy[1] < 3
+
+    assert solver.refresh_facility_state(room)
+
+    assert solver._wait_drone_interface.call_count == (0 if fixed_strategy else 1)
+    assert solver._read_trade_product_card.call_count == (0 if fixed_strategy else 1)
+    assert solver.op_data.facility_product(room) == (
+        "lmd" if fixed_strategy else "orundum"
+    )
 
 
 @pytest.mark.parametrize("transition", ["open_panel", "retry_name"])

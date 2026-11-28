@@ -38,7 +38,7 @@ def set_mower_thread(thread):
 def _task_response(task, op_data):
     from jsonpickle import encode
 
-    from arknights_mower.utils.task_presentation import build_task_presentation
+    from arknights_mower.utils.task_presentation import build_queue_task_presentation
 
     response = json.loads(encode(task, unpicklable=False))
     response["display_name"] = task.display_name
@@ -49,7 +49,7 @@ def _task_response(task, op_data):
     ):
         snapshot = copy(task)
         snapshot.plan = plan
-        response["presentation"] = build_task_presentation(snapshot, op_data)
+        response["presentation"] = build_queue_task_presentation(snapshot, op_data)
     return response
 
 
@@ -78,9 +78,14 @@ def add_task():
                         .astimezone(get_localzone())
                         .replace(tzinfo=None)
                     )
+                    plan = task["plan"]
+                    if isinstance(plan, dict) and "" in plan:
+                        if plan[""] != []:
+                            raise ValueError("请为已填写干员的任务选择房间")
+                        del plan[""]
                     new_task = SchedulerTask(
                         time=task_time,
-                        task_plan=task["plan"],
+                        task_plan=plan,
                         task_type=task["task_type"],
                         meta_data=task["meta_data"],
                     )
@@ -169,7 +174,7 @@ def add_task():
         if base_scheduler and mower_thread and mower_thread.is_alive():
             op_data = copy(getattr(base_scheduler, "op_data", None))
             if op_data is not None:
-                for name in ("operators", "group_shift_state"):
+                for name in ("operators", "group_shift_state", "facility_states"):
                     if (values := getattr(op_data, name, None)) is not None:
                         setattr(op_data, name, values.copy())
                 if (groups := getattr(op_data, "groups", None)) is not None:

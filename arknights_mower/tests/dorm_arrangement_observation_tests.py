@@ -148,6 +148,31 @@ def incident(monkeypatch, offline_maintenance):
     return solver, physical, snapshots
 
 
+@pytest.mark.parametrize("use_up", [False, True])
+def test_full_control_center_mood_only_reads_a_required_use_up_countdown(
+    incident, use_up
+):
+    solver, physical, _ = incident
+    name = "歌蕾蒂娅"
+    physical["central"] = [name]
+    op = solver.op_data.operators[name]
+    op.current_room, op.current_index = "central", 0
+    op.mood, op.exhaust_time = 24, datetime.now()
+    op.exhaust_require, op.lower_limit = use_up, 22
+
+    reading = solver.get_agent_from_room("central", [0])
+
+    assert reading[0]["mood"] == 24
+    if use_up:
+        assert reading[0]["time"] == solver.read_operator_time.return_value
+        assert op.time_stamp < op.exhaust_time < reading[0]["time"]
+        solver.read_operator_time.assert_called_once()
+    else:
+        assert reading[0].get("time") is None
+        assert op.exhaust_time is None
+        solver.read_operator_time.assert_not_called()
+
+
 @pytest.mark.parametrize("first_read_fails", [False, True])
 @pytest.mark.parametrize("already_in_selection", [False, True])
 def test_staffing_reuses_only_product_read_in_this_visit(
@@ -203,23 +228,27 @@ def test_staffing_reuses_only_product_read_in_this_visit(
 
 
 @pytest.mark.parametrize(
-    ("starts_open", "change", "fail_first"),
+    ("starts_open", "change", "fail_first", "empty"),
     [
-        (True, False, False),
-        (False, False, False),
-        (True, True, False),
-        (True, True, True),
-        (False, True, True),
+        (True, False, False, False),
+        (False, False, False, False),
+        (True, True, False, False),
+        (True, True, True, False),
+        (False, True, True, False),
+        (True, True, False, True),
+        (False, True, False, True),
     ],
 )
 @pytest.mark.parametrize(
     ("strategy_name", "product"), [("开采协力", "orundum"), ("龙门商法", "lmd")]
 )
-def test_trade_staffing_reads_strategy_and_residents_in_current_panel_order(
-    incident, starts_open, change, fail_first, strategy_name, product
+def test_trade_staffing_reads_roster_before_strategy(
+    incident, starts_open, change, fail_first, empty, strategy_name, product
 ):
     solver, physical, snapshots = incident
     room = "room_3_2"
+    if empty:
+        physical[room][0] = ""
     resident = physical[room][0]
     target = "陈" if change else resident
     task = SchedulerTask(
@@ -318,16 +347,15 @@ def test_trade_staffing_reads_strategy_and_residents_in_current_panel_order(
 
     solver.agent_arrange_room({}, room, task.plan)
 
-    expected = (
-        ["roster", "close", "strategy"]
-        if starts_open
-        else ["strategy", "open", "roster"]
-    )
+    expected = [] if starts_open else ["open"]
+    expected.append("roster")
+    if not empty:
+        expected.extend(["close", "strategy"])
     if change:
-        if starts_open:
+        if not empty:
             expected.append("open")
         expected.extend(["select", "roster"])
-        if fail_first:
+        if fail_first or empty:
             expected.extend(["close", "strategy"])
     assert events == expected
     assert room_titles[:2] == ["room_3_1", room]
@@ -336,7 +364,7 @@ def test_trade_staffing_reads_strategy_and_residents_in_current_panel_order(
     assert task.plan == {}
     if change:
         assert solver.choose_agent.call_args.kwargs["selection_product"] == (
-            None if fail_first else product
+            None if fail_first or empty else product
         )
     assert solver.op_data.facility_product_count("orundum") == int(product == "orundum")
     assert solver.op_data.facility_product_count("lmd") == int(product == "lmd")
@@ -381,6 +409,15 @@ def test_generated_idle_release_preserves_resting_group(
 ):
     solver, physical, snapshots = incident
     data = solver.op_data
+    # 满心情室友的计时栏是清晰灰底，陈的心情条显示她仍未满。
+    solver.recog.gray[:, 1650:1780] = 137
+    solver.recog.img = np.repeat(solver.recog.gray[:, :, None], 3, axis=2)
+    solver.recog.capture_started_at = datetime.now()
+    read_name = solver.read_screen.side_effect
+    solver.read_screen.side_effect = lambda *args, **kw: (
+        "06:20:00" if kw.get("type") == "time" else read_name(*args, **kw)
+    )
+    solver.scroll_room_operators.side_effect = lambda *, bottom, **kwargs: bool(bottom)
     if single_target:
         data.config.ope_resting_priority.append("陈")
     before = [
@@ -403,7 +440,8 @@ def test_generated_idle_release_preserves_resting_group(
     for _ in range(3):
         assert solver.agent_get_mood(read_rooms=False, return_plan=True) == {}
         assert len(solver.tasks) == count
-    assert any("" in row for row in snapshots) == single_target
+    # 全满原班直接换入，离队室友和仍在轮休的同组干员各保留原有记录。
+    assert all("" not in row for row in snapshots)
     completed = data.operators["斯卡蒂"]
     assert not completed.current_room
     assert completed.time_stamp is not None
@@ -503,7 +541,8 @@ def test_only_adding_residents_reuses_single_recovery_readback(incident):
 
     assert snapshots == [empty, temporary, target]
     assert solver.choose_agent.call_count == solver.tap_confirm.call_count == 2
-    assert solver.op_data.operators["歌蕾蒂娅"].dorm_recovery_index == 2
+    assert solver.op_data.operators["歌蕾蒂娅"].current_index == 2
+    assert solver.op_data.operators["歌蕾蒂娅"].dorm_recovery_index == -1
     assert not solver.task.plan
 
 
