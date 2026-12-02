@@ -371,11 +371,11 @@
         10501
     ],
     "合约赏金": [
-        "act5d1_point_conbounty",
-        "act5d1_point_conbounty",
+        "CRISIS_SHOP_COIN",
+        "CRISIS_SHOP_COIN",
         "合约赏金",
-        "NONE",
-        -10000
+        "NORMAL",
+        10501
     ],
     "CRISIS_SHOP_COIN_V2": [
         "CRISIS_SHOP_COIN_V2",
@@ -16084,5 +16084,47 @@
         "黑曜石节手环",
         "NONE",
         -10000
+    ],
+    "p_char_4240_roland": [
+        "p_char_4240_roland",
+        "p_char_4240_roland",
+        "罗兰的信物",
+        "MATERIAL",
+        700200
+    ],
+    "罗兰的信物": [
+        "p_char_4240_roland",
+        "p_char_4240_roland",
+        "罗兰的信物",
+        "MATERIAL",
+        700200
+    ],
+    "p_char_4241_renatu": [
+        "p_char_4241_renatu",
+        "p_char_4241_renatu",
+        "初旬的信物",
+        "MATERIAL",
+        700201
+    ],
+    "初旬的信物": [
+        "p_char_4241_renatu",
+        "p_char_4241_renatu",
+        "初旬的信物",
+        "MATERIAL",
+        700201
+    ],
+    "p_char_4152_morphs": [
+        "p_char_4152_morphs",
+        "p_char_4152_morphs",
+        "莫菲丝的信物",
+        "MATERIAL",
+        600141
+    ],
+    "莫菲丝的信物": [
+        "p_char_4152_morphs",
+        "p_char_4152_morphs",
+        "莫菲丝的信物",
+        "MATERIAL",
+        600141
     ]
 }
