@@ -31,14 +31,14 @@ def badge_frame():
     return cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2RGB)
 
 
-def test_badge_with_selected_right_neighbor_stays_unknown(badge_frame):
+def test_badge_with_selected_right_neighbor_is_explained_by_neighbor_frame(badge_frame):
     # 古米未选中、右上角带徽章，且右邻芬被选中：窗口 69..294，
     # 芬的蓝框左边落在 285，于是本卡窗口最右 8 列被邻框占满。
     # 上沿（0.214）与下沿（0.254）都被徽章和下排选中卡抬离 0，
-    # 右竖边（0.875）来自邻框，可用证据既不足以判未选中，也不能
-    # 判选中，因此返回 None 交由调用方重读。
+    # 右竖边（0.875）来自邻框；卡片外侧的下沿前段同样是蓝框，
+    # 说明这条竖边可由同排相邻卡片的选中框解释，因此判为未选中。
     gumi = ((91, 428), (280, 460))
-    assert agent_card_selected(badge_frame, gumi) is None
+    assert agent_card_selected(badge_frame, gumi) is False
 
 
 def test_badge_on_selected_card_stays_true(badge_frame):
