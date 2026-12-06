@@ -69,11 +69,7 @@ def restore_chip_product(solver):
             delta.update(state["delta"])
         record._apply_inventory_delta(conn, delta)
         if state["delta"] and not state.get("produced"):
-            names = state["delta"]
-            conn.executemany(
-                "DELETE FROM inventory WHERE item_name=?", [(name,) for name in names]
-            )
-            record._mark_workshop_inventory(conn, names)
+            record._invalidate_inventory(conn, state["delta"], keep_last_confirmed=True)
         conn.execute("DELETE FROM growth_chip_restore")
         conn.commit()
     record.workshop_inventory_changed.set()
@@ -320,73 +316,105 @@ def _run_maa(solver, action, deadline):
                 solver.recog.reset_after_external_control()
 
 
-def purchase_catalyst(solver, action, deadline):
-    """Run an exact-shortage Custom purchase before native chip manufacturing."""
-    from arknights_mower.utils.maa_catalyst import (
-        begin_purchase,
-        cancel_purchase,
-        entry_for_count,
-        finish_purchase,
-        task_quantity,
-    )
-    from arknights_mower.utils.scene import Scene
-
-    if (
-        config.stop_mower.is_set()
-        or config.stop_maa.is_set()
-        or not config.conf.maa_growth_enabled
-        or datetime.now() >= deadline
-        or solver.find_next_task(datetime.now() + timedelta(seconds=30)) is not None
-    ):
-        return False
-    count = action.get("catalyst_purchase", 1)
-    token = begin_purchase(action["uid"], count)
-    if token is None:
-        return False
-    accepted = False
-    attempted = False
-    run = {"token": token, "count": count, "confirmed": False}
-    try:
-        solver.scene_graph_navigation(Scene.SHOP_OTHERS)
+def _wait_for_catalyst_task(solver, deadline):
+    budget = time.monotonic() + max(0, (deadline - datetime.now()).total_seconds())
+    while solver.MAA.running():
         if (
             config.stop_mower.is_set()
             or config.stop_maa.is_set()
             or not config.conf.maa_growth_enabled
-            or datetime.now() >= deadline
             or solver.find_next_task(datetime.now() + timedelta(seconds=30)) is not None
+            or time.monotonic() >= budget
         ):
+            solver.MAA.stop()
+            return False
+        solver.sleep(0.5)
+    return True
+
+
+def _can_exchange(solver, deadline):
+    return (
+        not config.stop_mower.is_set()
+        and not config.stop_maa.is_set()
+        and config.conf.maa_growth_enabled
+        and datetime.now() < deadline
+        and solver.find_next_task(datetime.now() + timedelta(seconds=30)) is None
+    )
+
+
+def purchase_catalyst(solver, action, deadline):
+    """Open the item once and price the remaining growth shortage before payment."""
+    from arknights_mower.utils import maa_catalyst as catalyst
+    from arknights_mower.utils.scene import Scene
+
+    if not _can_exchange(solver, deadline):
+        return False
+    planned = action["catalyst_purchase"]
+    token = catalyst.begin_purchase(action["uid"], planned)
+    if token is None:
+        return False
+    accepted = False
+    attempted = False
+    run = {"token": token, "confirmed": False}
+    try:
+        solver.scene_graph_navigation(Scene.SHOP_OTHERS)
+        if not _can_exchange(solver, deadline):
             return False
         attempted = True
-        with task_quantity(count):
+        with catalyst.task_quantity(planned):
             solver.initialize_maa()
-        task_id = solver.MAA.append_task(
-            "Custom", {"task_names": [entry_for_count(count)]}
+        solver.MAA.append_task(
+            "Custom", {"task_names": [catalyst.entry_for_count(planned)]}
         )
-        if config.stop_mower.is_set() or config.stop_maa.is_set():
+        solver.MAA.start()
+        if not _wait_for_catalyst_task(solver, deadline) or not _can_exchange(
+            solver, deadline
+        ):
             attempted = False
             return False
-        run.update(task_id=task_id, generation=solver._maa_activity_generation)
+        solver.recog.update()
+        balances = catalyst.read_shop_balances(solver.recog.img)
+        if balances is None:
+            logger.warning(
+                "未读到芯片助剂持有量或采购凭证余额，跳过兑换",
+                extra={"log_group": "growth-planning"},
+            )
+            return False
+        count = catalyst.prepare_payment(token, action["catalyst_target"], balances)
+        if count is None:
+            return False
+        if not count:
+            solver.back()
+            return True
+        if count != planned:
+            solver.release_maa()
+            with catalyst.task_quantity(count):
+                solver.initialize_maa()
+        if not _can_exchange(solver, deadline):
+            attempted = False
+            return False
+        entry = catalyst.payment_entry(count)
+        task_id = solver.MAA.append_task("Custom", {"task_names": [entry]})
+        if not _can_exchange(solver, deadline):
+            attempted = False
+            return False
+        run.update(
+            count=count, task_id=task_id, generation=solver._maa_activity_generation
+        )
         solver.maa_catalyst_run = run
         accepted = True
         solver.MAA.start()
-        budget = time.monotonic() + max(0, (deadline - datetime.now()).total_seconds())
-        while solver.MAA.running():
-            if (
-                config.stop_mower.is_set()
-                or config.stop_maa.is_set()
-                or not config.conf.maa_growth_enabled
-                or solver.find_next_task(datetime.now() + timedelta(seconds=30))
-                is not None
-                or time.monotonic() >= budget
-            ):
-                solver.MAA.stop()
-                break
-            solver.sleep(0.5)
+        _wait_for_catalyst_task(solver, deadline)
         if run["confirmed"]:
             logger.info(
                 "已兑换%d个芯片助剂，扣除%d采购凭证",
                 count,
                 90 * count,
+                extra={"log_group": "growth-planning"},
+            )
+        elif run.get("failed_before_purchase"):
+            logger.warning(
+                "芯片助剂兑换在付款前失败，保留原库存",
                 extra={"log_group": "growth-planning"},
             )
         else:
@@ -398,9 +426,12 @@ def purchase_catalyst(solver, action, deadline):
     finally:
         try:
             if not attempted:
-                cancel_purchase(token)
+                catalyst.cancel_purchase(token)
             elif not run["confirmed"]:
-                finish_purchase(token, accepted=accepted)
+                catalyst.finish_purchase(
+                    token,
+                    payment_possible=accepted and not run.get("failed_before_purchase"),
+                )
         finally:
             solver.maa_catalyst_run = None
             try:
@@ -450,21 +481,6 @@ def run_growth(solver):
             snapshot = get_cultivate_snapshot()
             if snapshot is None:
                 return
-            ready = list(
-                candidates(
-                    snapshot,
-                    get_skill_data(),
-                    get_all_plans(),
-                    load_goals(),
-                    config.conf.growth_crafting_order,
-                    record.get_inventory_counts(),
-                    cumulative=True,
-                )
-            )
-            if not ready:
-                break
-            action = ready[0]
-            catalyst_purchase = sum(item.get("catalyst_purchase", 0) for item in ready)
             next_task = solver.find_next_task()
             deadline = (
                 min(
@@ -474,15 +490,36 @@ def run_growth(solver):
                 if next_task
                 else datetime.now() + timedelta(minutes=5)
             )
+            uid = str(snapshot.get("_mower_player", {}).get("uid", ""))
+            stock, _ = record.get_growth_preview_inventory(uid)
+            ready = list(
+                candidates(
+                    snapshot,
+                    get_skill_data(),
+                    get_all_plans(),
+                    load_goals(),
+                    config.conf.growth_crafting_order,
+                    stock,
+                    cumulative=True,
+                )
+            )
+            if not ready:
+                break
+            action = ready[0]
+            catalyst_purchase = sum(item.get("catalyst_purchase", 0) for item in ready)
             if catalyst_purchase:
                 from arknights_mower.utils.maa_catalyst import MAX_PURCHASE
 
                 purchase = {
                     **action,
                     "catalyst_purchase": min(catalyst_purchase, MAX_PURCHASE),
+                    "catalyst_target": stock["芯片助剂"] + catalyst_purchase,
                 }
                 if not purchase_catalyst(solver, purchase, deadline):
-                    return
+                    # An interrupted payment holds only the affected materials.
+                    available, _ = record.get_growth_preview_inventory(uid)
+                    if "芯片助剂" in available:
+                        return
                 continue
             dual = Counter()
             for item in ready:

@@ -34,6 +34,7 @@ from arknights_mower.solvers.base_mixin import (
     AgentSelectionNotReady,
     AgentSelectionPageChanged,
     BaseMixin,
+    RoomEntryUnconfirmed,
     agent_card_selected,
     fixed_selection_profile,
     selection_shows_power_plant,
@@ -7483,7 +7484,9 @@ class BaseSchedulerSolver(
                                 uncertain = [output, *costs]
                                 if current_material.get("goldCost"):
                                     uncertain.append("龙门币")
-                                invalidate_workshop_inventory(uncertain)
+                                invalidate_workshop_inventory(
+                                    uncertain, keep_last_confirmed=True
+                                )
                                 send_message(
                                     f"{agent}加工{current_name}后未能确认加工完成，"
                                     "已暂停相关材料的加工，请重新读取仓库。",
@@ -14180,14 +14183,16 @@ class BaseSchedulerSolver(
         self.__dict__.pop("_order_return_unresolved", None)
         self.__dict__.pop("_order_return_room", None)
 
-    def scene_graph_navigation(self, scene, *, restart_on_unknown=False):
+    def scene_graph_navigation(
+        self, scene, *, restart_on_unknown=False, stop_when=None
+    ):
         # 上层恢复仍须先取消读单后迟到的暂选，才能交回通用场景图。
         if "_order_return_unresolved" in self.__dict__:
             self._return_after_order_countdown()
             if scene == Scene.INFRA_MAIN:
                 return
         return super().scene_graph_navigation(
-            scene, restart_on_unknown=restart_on_unknown
+            scene, restart_on_unknown=restart_on_unknown, stop_when=stop_when
         )
 
     def collect_recycling(self):
@@ -17192,8 +17197,12 @@ class BaseSchedulerSolver(
             ) or self.find("room_detail"):
                 return True
             if self.find(template, score=0.9):
-                # 原按钮仍在时回房读结果；按钮已消失则等待迟到的二次确认。
-                self.back(interval=min(0.2, remaining))
+                if template == "confirm_blue" and room.startswith("room_"):
+                    self._return_from_run_order_selection(
+                        room, observation, deadline=deadline
+                    )
+                else:
+                    self.back(interval=min(0.2, remaining))
                 return True
             self.sleep(
                 min(self.performance_profile.screenshot_interval / 1000, remaining)
@@ -17277,6 +17286,12 @@ class BaseSchedulerSolver(
         except RunOrderConfirmationUnresolved:
             # 追加观察已结束，沿用一次正常退页实读；不再获得额外等待。
             if self.find("room_detail"):
+                if (
+                    self.task.type == TaskTypes.RUN_ORDER
+                    and room.startswith("room_")
+                    and (self.detect_room() != room or self.find("double_confirm/main"))
+                ):
+                    raise
                 return
             if self.scene() == Scene.INFRA_ARRANGE:
                 self.back(interval=0.2)
@@ -17375,8 +17390,14 @@ class BaseSchedulerSolver(
                     self.sleep(0.2)
                     continue
                 if submission_observed:
-                    # 提交反馈结束后仍显示选人页，也可能已经进驻；返回房间由调用方实读核验。
-                    self.back(interval=0.2)
+                    if (
+                        self.task.type == TaskTypes.RUN_ORDER
+                        and template == "confirm_blue"
+                        and room.startswith("room_")
+                    ):
+                        self._return_from_run_order_selection(room, observation)
+                    else:
+                        self.back(interval=0.2)
                     break
                 if clicks and not retry_ready:
                     # 可能仍是点击前的旧帧；再观察一次才判断点击未生效。
@@ -17431,6 +17452,92 @@ class BaseSchedulerSolver(
                 if self._observe_run_order_confirmation(room, template, observation):
                     continue
                 raise RecognizeError("干员确认画面仍未稳定，返回房间重试")
+
+    def _return_from_run_order_selection(self, room, observation, *, deadline=None):
+        if self.find("arrange_confirm"):
+            return
+        timeout = self.performance_profile.transition_timeout
+        for attempt in range(2):
+            started = monotonic()
+            transition_deadline = started + timeout
+            if deadline is not None:
+                transition_deadline = min(deadline, transition_deadline)
+                if transition_deadline <= started:
+                    break
+            self.back(interval=min(0.2, transition_deadline - started))
+            if self._wait_for_run_order_room_or_confirmation(room, transition_deadline):
+                return
+            if (
+                attempt
+                or self.scene()
+                not in (Scene.INFRA_ARRANGE_ORDER, Scene.RIIC_OPERATOR_SELECT)
+                or not self.find("confirm_blue", score=0.9)
+                or self.find("confirm")
+                or self.find("double_confirm/main")
+            ):
+                break
+
+        pending = getattr(self.task, "run_order_confirmation_pending", None)
+        if (
+            deadline is None
+            and pending
+            and pending["room"] == room
+            and pending["submitted"]
+            and not pending["exhausted"]
+        ):
+            deadline = observation.enter_context(
+                self._run_order_confirmation_observation()
+            )
+        if deadline is not None:
+            if self._wait_for_run_order_room_or_confirmation(room, deadline):
+                return
+            raise ObservationTimeout("提交换人后回房超时")
+        raise RecognizeError(f"提交换人后未确认回到{self.translate_room(room)}")
+
+    def _wait_for_run_order_room_or_confirmation(self, room, deadline):
+        poll_interval = self.performance_profile.poll_interval
+        reentered = False
+        while True:
+            self._observation_remaining()
+            scene = self.scene()
+            if scene != Scene.CONNECTING and (
+                self.find("arrange_confirm")
+                or (
+                    scene == Scene.INFRA_DETAILS
+                    and self.detect_room() == room
+                    and not self.find("double_confirm/main")
+                )
+            ):
+                return monotonic() <= deadline
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return False
+            if (
+                not reentered
+                and scene == Scene.INFRA_MAIN
+                and self.find("control_central")
+                and not self.find("double_confirm/main")
+            ):
+                reentered = True
+                try:
+                    with self.observation_deadline(deadline):
+                        self.enter_room(room, max_attempts=1)
+                except ObservationTimeout:
+                    self._observation_remaining()
+                    return False
+                except RoomEntryUnconfirmed:
+                    # 进房画面仍可能迟到，沿用本次返回的剩余观察时间。
+                    pass
+                continue
+            if scene == Scene.CONNECTING:
+                try:
+                    with self.observation_deadline(deadline):
+                        if self.waiting_solver(restart_on_timeout=False):
+                            continue
+                except ObservationTimeout:
+                    self._observation_remaining()
+                return False
+            self.sleep(min(poll_interval, remaining))
 
     def _open_check_in_detail(self):
         """训练室主页面点 arrange_check_in（屏幕左侧 ~(101,441)）开进驻信息浮窗。
@@ -25290,14 +25397,10 @@ class BaseSchedulerSolver(
         if line is not None:
             logger.log(line.level, line.text, extra={"log_group": "maa-integration"})
 
-    def update_maa_navigation(self, path):
+    def update_maa_navigation(self, ota_tasks_path):
         """Download navigation atomically, falling back to an intact local cache."""
-        from arknights_mower.utils.maa_runtime import navigation_cache_path
         from arknights_mower.utils.update_runtime import read_json, write_json
 
-        ota_tasks_path = navigation_cache_path(
-            path, android=os.environ.get("MOWER_ANDROID") == "1"
-        )
         try:
             logger.debug(
                 "开始更新MAA活动关卡导航……", extra={"log_group": "software-update"}
@@ -25380,34 +25483,27 @@ class BaseSchedulerSolver(
         if os.environ.get("MOWER_ANDROID") == "1":
             from mower_android.maa import Asst
 
+            from arknights_mower.utils.maa_runtime import navigation_cache_path
+
             self.maa_callback = MaaCallbackLog()
             self.MAA = VerifiedAsst(Asst, config.conf.maa_path, callback)
             self.stages = []
-            navigation = self.update_maa_navigation(
-                pathlib.Path(resolve_config_path(config.conf.maa_path))
-            )
+            path = pathlib.Path(resolve_config_path(config.conf.maa_path))
+            ota_tasks_path = navigation_cache_path(path, android=True)
+            navigation = self.update_maa_navigation(ota_tasks_path)
             if getattr(config.conf, "maa_growth_enabled", False):
                 from arknights_mower.utils.growth_execution import merge_growth_tasks
 
                 navigation = merge_growth_tasks(navigation or {})
-                from arknights_mower.utils.maa_runtime import navigation_cache_path
                 from arknights_mower.utils.update_runtime import write_json
 
-                write_json(
-                    navigation_cache_path(
-                        pathlib.Path(resolve_config_path(config.conf.maa_path)),
-                        android=True,
-                    ),
-                    navigation,
-                )
+                write_json(ota_tasks_path, navigation)
             if navigation is not None:
                 from arknights_mower.utils.maa_resource_update import (
                     load_android_maa_navigation,
                 )
 
-                if not load_android_maa_navigation(
-                    pathlib.Path(resolve_config_path(config.conf.maa_path)), navigation
-                ):
+                if not load_android_maa_navigation(path, navigation):
                     raise MaaCallError("load", detail="Android 活动导航加载失败")
                 logger.info(
                     "MAA Android 活动关卡导航加载成功",
