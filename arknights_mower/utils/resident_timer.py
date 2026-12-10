@@ -14,6 +14,10 @@ from arknights_mower.utils.image import loadimg
 _TIMER_ROWS = (270, 480, 690, 460, 668, 877, 898)
 _DIGIT_STARTS = (12, 29, 51, 68, 90, 107)
 _MAX_PIXEL_ERROR = 32  # 以背景为 0、白色为 255 的笔画强度。
+_STROKE_LEVEL = 110  # 笔画轮廓的二值化门槛，落在抗锯齿过渡之上。
+_GLYPH_LEVEL = 127  # 字模图集的同一门槛，与实读图换算到相同的笔画强度。
+_MIN_OUTLINE_MARGIN = 8  # 判读字与次优字的轮廓差异下限。
+_MAX_OUTSIDE_STROKE = 48  # JPEG 帧在灰底与白笔画交界处留下暗边和浅亮点。
 
 
 def is_resident_timer_scope(scope):
@@ -145,7 +149,7 @@ def resident_timer_supports_ocr(image: np.ndarray, text: str, top: int) -> bool:
         if gray is None:
             return False
     background = int(gray[0, 0])
-    darkest, brightest, _, _ = cv2.minMaxLoc(gray)
+    _, brightest, _, _ = cv2.minMaxLoc(gray)
     if brightest < 240 or background > 185:
         return False
     mask = gray > (255 + background) // 2
@@ -175,24 +179,22 @@ def resident_timer_supports_ocr(image: np.ndarray, text: str, top: int) -> bool:
         return True
     if height not in (21, 22) or y + 23 > 35:
         return False
-    digits, colon = glyphs
-    expected = np.concatenate(
-        [colon if char == ":" else digits[int(char)] for char in text], axis=1
-    )
-    # 卡片纵向移动时，笔画的亮度可落在相邻像素行之间。保留数字的横向位置。
-    vertical = np.ones((3, 1), np.uint8)
-    # JPEG 压缩会在灰底的白色笔画旁留下暗边和浅亮点。只在复核 OCR 时容许这些亮度偏差。
-    pixel_error = 48 if darkest < background - 3 else _MAX_PIXEL_ERROR
-    low = cv2.erode(expected, vertical) - pixel_error
-    high = cv2.dilate(expected, vertical) + pixel_error
+    digits, _colon = glyphs
     alpha = np.maximum(gray.astype(np.float32) - background, 0) * (
         255 / (255 - background)
     )
-    strip = alpha[y - 1 : y + 23, 12:124]
-    bad = (strip < low) | (strip > high)
-    # 每个数字或冒号至多容许四个像素破损。两个冒号的四个点已逐一检查。
-    for cell in np.split(bad, (17, 34, 39, 56, 73, 78, 95), axis=1):
-        if np.count_nonzero(cell) > 4:
-            return False
-    strip[:] = 0
-    return np.max(alpha) <= pixel_error
+    # 按笔画轮廓比对，不比对亮度：不同后端渲染同一字模的笔画宽度会差一两个
+    # 像素，亮度差因此远超单像素容差，而轮廓的对称差仍然稳定。
+    cells = _digit_cells(alpha[y - 1 : y + 23] > _STROKE_LEVEL)
+    outlines = digits > _GLYPH_LEVEL
+    xor = (cells[:, None] ^ outlines[None]).sum(axis=(2, 3))
+    wanted = np.array([int(char) for char in text if char != ":"])
+    # OCR 认出的字必须就是轮廓最接近的那个字，否则这一次读数没有依据。
+    if not np.array_equal(xor[np.arange(6), wanted], xor.min(axis=1)):
+        return False
+    ordered = np.sort(xor, axis=1)
+    if np.any(ordered[:, 1] - ordered[:, 0] < _MIN_OUTLINE_MARGIN):
+        return False
+    outside = alpha.copy()
+    outside[:, 11:125] = 0
+    return float(np.max(np.abs(outside))) <= _MAX_OUTSIDE_STROKE

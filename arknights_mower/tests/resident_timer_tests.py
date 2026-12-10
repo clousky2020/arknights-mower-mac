@@ -300,3 +300,50 @@ def test_unreadable_frame_can_recover_on_next_capture(tiles, monkeypatch):
     assert reader.read_time(scope, None) == 3 * 3600 + 60 + 29
     assert reader.recog.update.call_count == 2
     engine.assert_called_once()
+
+
+def low_pass(clock, kernel=(0.2, 0.6, 0.2)):
+    """重采样后端的横向低通：笔画边缘多出一圈中间亮度，宽度会差一两个像素。"""
+    field = cv2.filter2D(
+        clock.astype(np.float32),
+        -1,
+        np.array([kernel], dtype=np.float32),
+        borderType=cv2.BORDER_REPLICATE,
+    )
+    return np.clip(np.rint(field), 0, 255).astype(np.uint8)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("full-running", "00:00:24"),
+        ("empty-running", "10:06:34"),
+        ("last-second", "00:00:01"),
+        ("work", "03:01:29"),
+    ],
+)
+def test_low_pass_clock_still_confirms_the_same_seconds(
+    tiles, monkeypatch, name, value
+):
+    frame, scope, _ = saved(tiles, name)
+    top = scope[0][1]
+    frame[top : top + 35, 1650:1780] = low_pass(frame[top : top + 35, 1650:1780])
+    blurred = frame[top : top + 35, 1650:1780]
+    # 低通后笔画宽度差一两个像素，字模直读不成立，读数须由 OCR 复核给出。
+    assert resident_timer.read_resident_timer(blurred) is None
+    assert resident_timer.resident_timer_supports_ocr(blurred, value, top)
+    for delta in (-1, 1):
+        wrong = f"{value[:-2]}{int(value[-2:]) + delta:02}"
+        assert not resident_timer.resident_timer_supports_ocr(blurred, wrong, top)
+    monkeypatch.setattr(rapidocr, "engine", Mock(return_value=ocr_result(value)))
+    assert BaseMixin().read_screen(frame, type="time", cord=scope) == value
+
+
+def test_low_pass_clock_still_rejects_a_broken_glyph(tiles):
+    frame, scope, _ = saved(tiles, "empty-running")
+    top = scope[0][1]
+    tile = frame[top : top + 35, 1650:1780]
+    tile[:, 107:124] = tile[0, 0]
+    assert not resident_timer.resident_timer_supports_ocr(
+        low_pass(tile), "10:06:34", top
+    )
