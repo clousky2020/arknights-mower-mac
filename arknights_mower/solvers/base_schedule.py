@@ -20235,6 +20235,19 @@ class BaseSchedulerSolver(
             if self.op_data.operators[_operator].room == room:
                 self.op_data.operators[_operator].time_stamp = None
 
+    def room_detail_ready(self) -> bool:
+        """进驻详情面板是否已完全展开。
+
+        判面板内部的整条白色背景带，而不是取单个像素：面板上沿在不同后端上
+        会多出边框和抗锯齿过渡行，只取一行会把已经展开的面板一直当成动画中。
+        """
+        img = getattr(getattr(self, "recog", None), "img", None)
+        if not isinstance(img, np.ndarray) or img.shape[:2] != (1080, 1920):
+            return False
+        if img.ndim != 3 or img.shape[2] < 3:
+            return False
+        return bool(np.all(img[4:26, 1300:1650, :3].min(axis=2) >= 252))
+
     @timed_step("room_detail")
     def turn_on_room_detail(self, room):
         for enter_times in range(3):
@@ -20246,8 +20259,8 @@ class BaseSchedulerSolver(
                     # 材料转化页没有进驻信息按钮，先回到房间视图。
                     self.back()
                 elif pos := self.find("room_detail"):
-                    # 取面板内部的白色，避开左边缘；标题出现后仍可能处于展开动画中。
-                    if all(self.get_color((1250, 1)) > [252] * 3):
+                    # 标题出现后仍可能处于展开动画中。
+                    if self.room_detail_ready():
                         return
                     logger.debug("等待进驻详情面板展开")
                     self.sleep(interval=0.5)
@@ -20265,7 +20278,7 @@ class BaseSchedulerSolver(
             if (
                 not self.find("connecting")
                 and self.find("room_detail")
-                and all(self.get_color((1250, 1)) > [252] * 3)
+                and self.room_detail_ready()
             ):
                 return
             for back_time in range(3):
@@ -20281,11 +20294,15 @@ class BaseSchedulerSolver(
     def _room_list_at_end(self, bottom):
         point = (1800, 925 if bottom else 138)
         card_top = 532 if bottom else 344
-        return (
-            self.get_color(point)[0] <= 51
-            and self.get_color((1800, card_top - 1))[0] >= 140
-            and self.get_color((1800, card_top))[0] <= 70
+        # 卡片上边界在不同后端上相差一行抗锯齿过渡，判亮度骤降而不是固定灰度值。
+        edge = any(
+            self.get_color((1800, card_top - 1 + dy))[0] >= 140
+            and self.get_color((1800, card_top - 1 + dy))[0]
+            - self.get_color((1800, card_top + dy))[0]
+            >= 100
+            for dy in range(4)
         )
+        return self.get_color(point)[0] <= 51 and edge
 
     def _require_room_list(self):
         if config.stop_mower.is_set():
@@ -20337,7 +20354,7 @@ class BaseSchedulerSolver(
                 if (
                     offset is not None
                     and isinstance(stamp, datetime)
-                    and all(self.get_color((1250, 1)) > [252] * 3)
+                    and self.room_detail_ready()
                     and self.detect_room() == room
                 ):
                     if (
@@ -25557,20 +25574,30 @@ class BaseSchedulerSolver(
             extra={"log_group": "maa-runtime"},
         )
         self.stages = []
+        # 后端自己决定 MAA 的传输方式：PlayTools 直接把帧和触控交给 MAA，
+        # 既没有 adb 也没有 adb 路径可用，套用 adb 的连接参数会直接失败。
+        needs_adb = getattr(self.device, "maa_needs_adb", True)
+        touch_option = getattr(self.device, "maa_touch_option", None)
         self.MAA.set_instance_option(
-            InstanceOptionType.touch_type, conf.maa_touch_option
+            InstanceOptionType.touch_type, touch_option or conf.maa_touch_option
         )
-        adb_path = getattr(self.device.client, "adb_bin", None) or resolve_config_path(
-            conf.maa_adb_path
-        )
+        if needs_adb:
+            adb_path = getattr(
+                self.device.client, "adb_bin", None
+            ) or resolve_config_path(conf.maa_adb_path)
+            serial = self.device.client.device_id
+        else:
+            adb_path = ""
+            serial = self.device.device_id
         for name in ("adblite_enabled", "kill_on_adb_exit"):
             option = getattr(InstanceOptionType, name, None)
             if option is not None:
                 self.MAA.set_instance_option(option, "0")
-        guard_adb(adb_path, timeout=io_timeout(10))
+        if needs_adb:
+            guard_adb(adb_path, timeout=io_timeout(10))
         if self.MAA.connect(
             adb_path,
-            self.device.client.device_id,
+            serial,
             conf.maa_conn_preset,
         ):
             logger.info("MAA 连接成功", extra={"log_group": "maa-runtime"})
@@ -27933,10 +27960,13 @@ class BaseSchedulerSolver(
             config.conf.close_simulator_when_idle
             and remaining_time > _LONG_IDLE_SECONDS
         ):
-            return "close"
+            # 没有独立模拟器的后端（游戏本身就是设备），关掉设备就是退出游戏。
+            return "close" if getattr(self.device, "owns_simulator", True) else "exit"
         if config.conf.exit_game_when_idle and remaining_time > _LONG_IDLE_SECONDS:
             return "exit"
-        if config.conf.return_home_when_idle:
+        if config.conf.return_home_when_idle and getattr(
+            self.device, "supports_keyevent", True
+        ):
             return "home"
         return "idle"
 

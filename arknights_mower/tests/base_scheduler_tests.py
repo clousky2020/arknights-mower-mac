@@ -7,6 +7,8 @@ from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
+import numpy as np
+
 # base_schedule 导入链（cultivate_depot→skland）会在 skland 模块加载时调用
 # SecuritySm.get_d_id() 发网络请求（环境性 flake，与测试无关）。与
 # mastery_choose_train_tests.py 同款 stub，避免单测依赖外网。
@@ -4319,3 +4321,82 @@ class TestClueProductCompleteWait(unittest.TestCase):
             self.assertEqual(levels.get(identifier), {"DEBUG"}, identifier)
         for message in ("基建：线索", "线索交流未开启或已结束"):
             self.assertEqual(levels[message], {"INFO"}, message)
+
+
+class TestRoomDetailReady(unittest.TestCase):
+    """进驻详情面板是否已展开，判的是面板内部的白色背景带。"""
+
+    @staticmethod
+    def solver_with(img):
+        solver = object.__new__(BaseSchedulerSolver)
+        solver.recog = SimpleNamespace(img=img)
+        return solver
+
+    def test_fully_expanded_panel_is_ready_even_with_a_border_row(self):
+        # 画面顶端的面板边框和抗锯齿过渡行不属于面板内部，不应参与判定。
+        img = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+        img[0:2, 1232:1920] = 222
+        img[2:130, 1232:1920] = 255
+
+        self.assertTrue(self.solver_with(img).room_detail_ready())
+
+    def test_panel_still_animating_is_not_ready(self):
+        img = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+        img[0:130, 1232:1920] = 255
+        img[4:26, 1300:1650] = 200
+
+        self.assertFalse(self.solver_with(img).room_detail_ready())
+
+    def test_missing_frame_is_not_ready(self):
+        self.assertFalse(self.solver_with(None).room_detail_ready())
+
+    def test_frame_of_another_size_is_not_ready(self):
+        img = np.full((1440, 2560, 3), 255, dtype=np.uint8)
+
+        self.assertFalse(self.solver_with(img).room_detail_ready())
+
+
+class TestRoomListAtEnd(unittest.TestCase):
+    """名单端点判据判卡片边界的亮度骤降，不依赖某一行的固定灰度值。"""
+
+    @staticmethod
+    def solver_with(column):
+        solver = object.__new__(BaseSchedulerSolver)
+        colors = {}
+
+        def color(pos):
+            colors[pos] = (int(column[pos[1]]),) * 3
+            return colors[pos]
+
+        solver.get_color = color
+        return solver
+
+    @staticmethod
+    def column_with(edge_row, edge_high, edge_low, point_row, point_value):
+        column = np.full(1080, 40, dtype=np.uint8)
+        column[edge_row] = edge_high
+        column[edge_row + 1] = edge_low
+        column[point_row] = point_value
+        return column
+
+    def test_top_end_accepts_a_transition_row(self):
+        # 重采样后端在卡片上边界留一行过渡，灰度高于原生采集时的值。
+        column = self.column_with(343, 222, 93, 138, 47)
+
+        self.assertTrue(self.solver_with(column)._room_list_at_end(False))
+
+    def test_top_end_accepts_the_native_edge(self):
+        column = self.column_with(343, 223, 48, 138, 47)
+
+        self.assertTrue(self.solver_with(column)._room_list_at_end(False))
+
+    def test_bottom_end_accepts_a_transition_row(self):
+        column = self.column_with(531, 178, 47, 925, 49)
+
+        self.assertTrue(self.solver_with(column)._room_list_at_end(True))
+
+    def test_uniform_column_is_not_an_end(self):
+        column = np.full(1080, 40, dtype=np.uint8)
+
+        self.assertFalse(self.solver_with(column)._room_list_at_end(False))
+        self.assertFalse(self.solver_with(column)._room_list_at_end(True))
