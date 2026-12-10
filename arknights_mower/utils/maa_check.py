@@ -64,24 +64,33 @@ def maa_check_params(adb: str | None = None, *, device: "Device | None" = None) 
     from arknights_mower.utils.maa_storage import load_options
 
     target = resolve_config_path(str(config.conf.maa_path))
+    # 没有 adb 的后端（PlayTools）自己给出连接参数，配置里的 adb 路径对它无意义。
+    needs_adb = getattr(device, "maa_needs_adb", True) if device is not None else True
+    if device is None:
+        maa_adb_path = resolve_config_path(str(config.conf.maa_adb_path))
+        serial = str(config.conf.adb if adb is None else adb)
+        touch_option = str(config.conf.maa_touch_option)
+    elif needs_adb:
+        maa_adb_path = getattr(device.client, "adb_bin", None) or resolve_config_path(
+            str(config.conf.maa_adb_path)
+        )
+        serial = str(device.client.device_id)
+        touch_option = str(config.conf.maa_touch_option)
+    else:
+        maa_adb_path = ""
+        serial = str(device.device_id)
+        touch_option = str(
+            getattr(device, "maa_touch_option", None) or config.conf.maa_touch_option
+        )
     return {
         "maa_path": target,
         "load_options": {
             key: str(value) for key, value in load_options(target).items()
         },
-        "maa_adb_path": (
-            getattr(device.client, "adb_bin", None) if device is not None else None
-        )
-        or resolve_config_path(str(config.conf.maa_adb_path)),
-        "adb": str(
-            device.client.device_id
-            if device is not None
-            else config.conf.adb
-            if adb is None
-            else adb
-        ),
+        "maa_adb_path": maa_adb_path,
+        "adb": serial,
         "maa_conn_preset": str(config.conf.maa_conn_preset),
-        "maa_touch_option": str(config.conf.maa_touch_option),
+        "maa_touch_option": touch_option,
     }
 
 

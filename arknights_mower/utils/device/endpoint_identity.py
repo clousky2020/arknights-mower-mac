@@ -9,6 +9,8 @@ from arknights_mower.utils.device.manager_io import MAX_OUTPUT
 
 BOOT_ID_COMMAND = "shell cat /proc/sys/kernel/random/boot_id"
 AVD_PRESETS = frozenset({"macos.avd", "linux.avd"})
+#: PlayCover reaches an iOS app through PlayTools, not through adb.
+PLAYCOVER_PRESET = "macos.playcover"
 CONFIRMED_START_PRESETS = AVD_PRESETS | {"linux.redroid", "linux.genymotion"}
 VERIFIED_ENDPOINT_PRESETS = (
     frozenset(

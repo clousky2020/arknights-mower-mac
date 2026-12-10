@@ -5,7 +5,7 @@ import shutil
 import sys
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from arknights_mower.utils.device_compatibility import (
     _PRESET_BY_ALIAS,
@@ -41,6 +41,7 @@ PresetId = Literal[
     "macos.bluestacks_air",
     "macos.avd",
     "macos.mumu_pro",
+    "macos.playcover",
     "linux.waydroid",
     "linux.avd",
     "linux.redroid",
@@ -111,6 +112,22 @@ class DeviceProfile(BaseModel):
     manager_query_timeout: float = 10.0
     simulator_hotkey: str = ""
     simulator_hotkey_delay: float = 3.0
+    # PlayCover 窗口里游戏画面的位置 [x, y, w, h]；空表示按窗口尺寸推算居中矩形。
+    playcover_content_rect: list[int] = Field(default_factory=list)
+
+    @field_validator("playcover_content_rect")
+    @classmethod
+    def validate_playcover_content_rect(cls, value):
+        if not value:
+            return []
+        if len(value) != 4:
+            raise ValueError("playcover_content_rect 需要 4 个整数 [x, y, w, h]")
+        if any(not isinstance(item, int) or isinstance(item, bool) for item in value):
+            raise ValueError("playcover_content_rect 只能包含整数")
+        x, y, width, height = value
+        if x < 0 or y < 0 or width <= 0 or height <= 0:
+            raise ValueError("playcover_content_rect 要求非负原点与正的宽高")
+        return list(value)
 
     @model_validator(mode="before")
     @classmethod

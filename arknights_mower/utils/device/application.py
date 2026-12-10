@@ -21,6 +21,7 @@ from arknights_mower.utils.device.discovery import DiscoveryResult, DiscoverySer
 from arknights_mower.utils.device.endpoint_identity import (
     AVD_PRESETS,
     CONFIRMED_START_PRESETS,
+    PLAYCOVER_PRESET,
     InstanceBindingError,
 )
 from arknights_mower.utils.device.genymotion import genymotion_repair
@@ -53,6 +54,9 @@ from arknights_mower.utils.performance import is_android_runtime
 if TYPE_CHECKING:
     from arknights_mower.utils.config.conf import Conf
     from arknights_mower.utils.device.device import Device
+    from arknights_mower.utils.device.playcover.device import (
+        PlayCoverDevice,
+    )
     from arknights_mower.utils.device.preflight import (
         PreflightError,
         PreflightResult,
@@ -94,6 +98,57 @@ class DeviceAdapter(Protocol[D]):
     ) -> D: ...
 
     def rebind(self, device: D, result: "PreflightResult") -> None: ...
+
+
+class PlayCoverDeviceAdapter:
+    """Serve a PlayCover window; there is no adb target to verify or rebind."""
+
+    def open(
+        self, configuration: DeviceConfiguration, *, connection_retries: int
+    ) -> "PlayCoverDevice":
+        device = self._build(configuration)
+        device.reconnect(retries=connection_retries)
+        return device
+
+    def start(self, configuration: DeviceConfiguration) -> None:
+        """Launch the game when its service is not already listening.
+
+        Only the cold start path calls this. ``preflight`` is a read-only
+        detection action, so it keeps reporting an unreachable service instead
+        of launching the game behind the user's back.
+        """
+        device = self._build(configuration)
+        try:
+            device.launch()
+        finally:
+            device.close()
+
+    def open_verified(
+        self, configuration: DeviceConfiguration, result: "PreflightResult"
+    ) -> "PlayCoverDevice":
+        # A PlayTools connection is the whole verification; nothing else to bind.
+        return self.open(configuration, connection_retries=1)
+
+    def rebind(self, device: "PlayCoverDevice", result: "PreflightResult") -> None:
+        # The endpoint is fixed by the configuration, so a discovery result can
+        # never relocate it.
+        device.reconnect(retries=1)
+
+    def _build(self, configuration: DeviceConfiguration) -> "PlayCoverDevice":
+        from arknights_mower.utils import config
+        from arknights_mower.utils.device.playcover.device import (
+            DeviceUnavailable,
+            PlayCoverDevice,
+        )
+
+        conf = config.conf
+        address = configuration.adb
+        if not address:
+            raise DeviceUnavailable("未配置 PlayCover 连接地址")
+        return PlayCoverDevice(
+            address,
+            content_rect=conf.device.playcover_content_rect or None,
+        )
 
 
 class LegacyDeviceAdapter:
@@ -187,6 +242,19 @@ def create_device_control() -> "DeviceControl[Device]":
         # Android's background display service owns its capture and transport.
         return DeviceControl(
             lambda: config.conf, LegacyDeviceAdapter(), on_fatal=shutdown.request
+        )
+    if config.conf.device.preset_id == PLAYCOVER_PRESET:
+        # PlayTools reaches an iOS app inside PlayCover over a TCP socket, so
+        # adb preflight, discovery and preparation have nothing to inspect.
+        from arknights_mower.utils.device.playcover.preflight import (
+            PlayCoverPreflight,
+        )
+
+        return DeviceControl(
+            lambda: config.conf,
+            PlayCoverDeviceAdapter(),
+            preflight=PlayCoverPreflight(),
+            on_fatal=shutdown.request,
         )
     avd = AVDController()
     waydroid = WaydroidController()
@@ -1053,6 +1121,12 @@ class DeviceControl(Generic[D]):
                 profile = profile.model_copy(update=ready_fields)
             if self._preflight is not None:
                 self._state = "starting"
+                start_adapter = getattr(self._adapter, "start", None)
+                if start_adapter is not None:
+                    # A backend whose service lives inside the game has nothing
+                    # to preflight until that game is running.
+                    with self._io_budget():
+                        start_adapter(configuration)
                 logger.info("正在检查设备 ADB、游戏安装与截图...")
                 with self._io_budget():
                     result = self._check_profile(profile)
@@ -1572,7 +1646,7 @@ class DeviceControl(Generic[D]):
             if self._session is None:
                 try:
                     reconnect = getattr(self._device, "reconnect", None)
-                    if not is_android_runtime() or not callable(reconnect):
+                    if not callable(reconnect):
                         raise DeviceRecoveryError(
                             "未配置设备会话适配器，保留任务等待恢复"
                         )
@@ -1581,8 +1655,16 @@ class DeviceControl(Generic[D]):
                         raise DeviceRecoveryError(
                             "原生设备目标已改变，不能恢复另一个目标"
                         )
+                    # 后端自己拥有游戏进程时（没有独立模拟器），恢复连接等于重新
+                    # 启动游戏，所以允许它重启一次；有会话的后端走下面的分支。
+                    restarts = (
+                        1 if getattr(self._device, "recovers_by_restart", False) else 0
+                    )
                     with self._io_budget():
-                        reconnect()
+                        if restarts:
+                            reconnect(restarts=restarts)
+                        else:
+                            reconnect()
                     if self.serial != serial:
                         raise DeviceRecoveryError(
                             "原生设备恢复后的目标不一致，保留原任务"
@@ -1594,7 +1676,16 @@ class DeviceControl(Generic[D]):
                 except Exception as exc:
                     self._session_error = exc
                     self._state = "failed"
-                    return self._failure("recovery_failed", exc)
+                    if isinstance(exc, RECOVERABLE_DEVICE_ERRORS):
+                        return self._failure("recovery_failed", exc)
+                    # This branch exists to recover, so failing to recover is a
+                    # recovery verdict: supervision waits and tries again. The
+                    # backend's own exception type is not one of the errors the
+                    # wait loop retries, and letting it through would end the
+                    # run on a device that is merely slow to come back.
+                    failure = DeviceRecoveryError(str(exc))
+                    failure.__cause__ = exc
+                    return self._failure("recovery_failed", failure)
             try:
                 deadline = None
                 helpers_rebuilt = False

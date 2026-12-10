@@ -163,6 +163,29 @@ class TestMaaCheck(unittest.TestCase):
 
         self.assertEqual(params["adb"], "configured-device")
 
+    def test_session_check_lets_a_clientless_backend_supply_its_own_transport(self):
+        mock_conf = MagicMock(
+            maa_path="/maa",
+            maa_adb_path="adb",
+            adb="stale-device",
+            maa_conn_preset="CompatMac",
+            maa_touch_option="maatouch",
+        )
+        # PlayCover reaches MAA through PlayTools, so there is no adb client and
+        # the configured adb path must not leak into the check.
+        device = SimpleNamespace(
+            maa_needs_adb=False,
+            maa_touch_option="MacPlayTools",
+            device_id="127.0.0.1:1717",
+        )
+
+        with patch("arknights_mower.utils.maa_check.config.conf", mock_conf):
+            params = maa_check_params(device=device)
+
+        self.assertEqual(params["maa_adb_path"], "")
+        self.assertEqual(params["adb"], "127.0.0.1:1717")
+        self.assertEqual(params["maa_touch_option"], "MacPlayTools")
+
     def test_workers_load_incremental_resources_and_report_connection_outcomes(self):
         params = {
             "maa_path": "/MAA",

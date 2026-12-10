@@ -522,6 +522,38 @@ def test_missing_adapter_pauses_instead_of_ending_supervision(cancellation):
     assert control.close().ok
 
 
+def test_backend_specific_recovery_failure_still_waits(cancellation):
+    """A backend that cannot reconnect must not end the run.
+
+    The wait loop only retries ``RECOVERABLE_DEVICE_ERRORS``. A backend raising
+    its own exception type would slip past it and stop supervision, which is
+    exactly what an idle shutdown must not do.
+    """
+
+    class Unreachable(RuntimeError):
+        """Stands in for a backend's own unreachable-device error."""
+
+    def reconnect(**kwargs):
+        raise Unreachable("启动后 120s 内未能连接 127.0.0.1:1717")
+
+    device = SimpleNamespace(
+        device_id="127.0.0.1:1717",
+        close=Mock(),
+        reconnect=reconnect,
+        recovers_by_restart=True,
+    )
+    control = DeviceControl(
+        lambda: SimpleNamespace(adb="127.0.0.1:1717"),
+        SimpleNamespace(open=Mock(return_value=device)),
+    )
+    control.start().unwrap()
+    failure = control.recover()
+    assert failure.ok is False
+    assert isinstance(failure.error.cause, DeviceRecoveryError)
+    assert isinstance(failure.error.cause.__cause__, Unreachable)
+    assert control.close().ok
+
+
 def test_compensation_and_helper_reopen_cannot_clear_unknown_input(cancellation):
     conf = Conf(device={"last_serial": "USB-A", "screenshot_backend": "adb_gzip"})
     adb, simulator = ADB(), Simulator()

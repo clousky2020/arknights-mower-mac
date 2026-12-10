@@ -468,6 +468,11 @@ class Device:
             self._auto_detect_avd()
         return config.conf.touch_fallback or self.avd_mode
 
+    @property
+    def supports_keyevent(self) -> bool:
+        """Whether this backend can inject Android key events such as BACK."""
+        return True
+
     def rebind_target(self, serial: str, adb_path: str, *, game_package=None) -> None:
         """Rebuild this handle only after its application verified the endpoint."""
         self._check_open()

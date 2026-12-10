@@ -1,0 +1,446 @@
+"""A Mower device backed by a PlayCover game window.
+
+Mower addresses a 1920x1080 frame; PlayTools addresses the window's own pixels
+and knows nothing about Mower's standard frame. This class is the only place
+where those two coordinate systems meet: frames come back resized, and every
+gesture is mapped to window pixels on the way out.
+
+Deliberately not a subclass of ``Device``. That class exists to drive an
+Android device over adb, and most of its machinery -- touch backend selection,
+droidcast capture, scrcpy restarts, focus recovery -- describes problems a
+PlayTools socket does not have. Inheriting it would mean carrying code paths
+that can never run and stubbing behaviours that would silently do nothing.
+"""
+
+import subprocess
+import time
+from contextlib import contextmanager
+from typing import Iterable
+
+import cv2
+import numpy as np
+
+from arknights_mower.utils.device.playcover import geometry
+from arknights_mower.utils.device.playcover.client import (
+    PlayToolsConnection,
+    PlayToolsError,
+)
+from arknights_mower.utils.device.playcover.geometry import ContentRect, GeometryError
+from arknights_mower.utils.device.playcover.protocol import ProtocolError
+from arknights_mower.utils.log import logger
+
+#: How long ``launch`` waits for the service to accept a connection. The game
+#: has to reach its first frame before PlayTools starts listening.
+DEFAULT_LAUNCH_TIMEOUT = 120.0
+#: Poll interval while waiting for the service to come up.
+LAUNCH_POLL_SECONDS = 1.0
+#: Bundle identifier PlayTools reports and PlayCover launches.
+GAME_BUNDLE_ID = "com.hypergryph.arknights"
+#: How long ``launch`` waits for a closed game to leave the process table.
+GAME_QUIT_TIMEOUT = 30.0
+
+
+class DeviceUnavailable(RuntimeError):
+    """The PlayTools service could not be reached."""
+
+
+class PlayCoverDevice:
+    """Drive the PlayCover game window through the PlayTools service.
+
+    The connection is opened lazily and reopened on demand, so constructing a
+    device does not require a running game; ``connect`` is what a caller uses
+    to find out whether one is.
+    """
+
+    def __init__(
+        self,
+        address: str,
+        *,
+        content_rect: ContentRect | tuple[int, int, int, int] | None = None,
+        adb_bin: str = "",
+        launch_timeout: float = DEFAULT_LAUNCH_TIMEOUT,
+    ) -> None:
+        self.address = address
+        self._client = PlayToolsConnection(address)
+        self._content_rect = (
+            _coerce_rect(content_rect) if content_rect is not None else None
+        )
+        self._profiled_size: tuple[int, int] | None = None
+        self._closed = False
+        self.adb_bin = adb_bin
+        self.launch_timeout = launch_timeout
+        #: PlayTools has no adb behaviour to force.
+        self.force_input_tap = False
+        self.session_control = None
+        self._device_id = address
+
+    # -- identification ----------------------------------------------------
+
+    @property
+    def device_id(self) -> str:
+        return self._device_id
+
+    @device_id.setter
+    def device_id(self, value: str) -> None:
+        self._device_id = value
+
+    @property
+    def game_package(self) -> str:
+        return GAME_BUNDLE_ID
+
+    @property
+    def content_rect(self) -> ContentRect:
+        """Where the game画面 sits inside the window.
+
+        Resolved on first use from the live window size, because guessing a
+        rectangle before a frame has been seen would silently mis-map taps.
+        """
+        if self._content_rect is None:
+            width, height = self.window_size
+            self._content_rect = geometry.standard_content_rect(width, height)
+        return self._content_rect
+
+    @property
+    def window_size(self) -> tuple[int, int]:
+        self._ensure_connected()
+        with self._service_errors():
+            return self._client.size
+
+    # -- connection --------------------------------------------------------
+
+    def connect(self) -> None:
+        """Open the service connection and remember the window geometry."""
+        self._check_open()
+        with self._service_errors():
+            self._client.connect()
+            size = self._client.size
+        if self._profiled_size is not None and size != self._profiled_size:
+            # A resized window invalidates a rectangle detected earlier.
+            logger.info(
+                "PlayCover 窗口尺寸变化 %s -> %s，重新检测内容矩形",
+                self._profiled_size,
+                size,
+            )
+            self._content_rect = None
+        self._profiled_size = size
+        if self._content_rect is None:
+            self._content_rect = geometry.standard_content_rect(*size)
+
+    @property
+    def connected(self) -> bool:
+        return self._client.connected
+
+    def _ensure_connected(self) -> None:
+        self._check_open()
+        if not self._client.connected:
+            self.connect()
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("设备已关闭")
+
+    @contextmanager
+    def _service_errors(self):
+        """Report wire-level failures as "the service is not usable".
+
+        Callers of this backend treat an unreachable game and a peer that stops
+        answering as one condition: the device cannot be driven right now, so
+        the work waits instead of ending. Letting the protocol's own exception
+        types escape would read as an unexpected bug and kill the run.
+        """
+        try:
+            yield
+        except (PlayToolsError, ProtocolError) as exc:
+            raise DeviceUnavailable(str(exc)) from exc
+
+    def close(self) -> None:
+        self._closed = True
+        self._client.close()
+
+    def reconnect(self, *, retries: int = 3, restarts: int = 0) -> None:
+        """Re-establish the service connection, starting the game if allowed.
+
+        ``restarts`` matches the ``Device`` signature. One restart is enough
+        here: the service lives inside the game, so a single ``launch`` either
+        brings it back or the endpoint is not coming up at all.
+        """
+        last_error: Exception | None = None
+        for attempt in range(max(retries, 1)):
+            try:
+                self._client.close()
+                self.connect()
+                return
+            except (DeviceUnavailable, PlayToolsError) as exc:
+                last_error = exc
+                if attempt + 1 < max(retries, 1):
+                    time.sleep(LAUNCH_POLL_SECONDS)
+        if restarts > 0:
+            self.launch()
+            return
+        raise DeviceUnavailable(f"无法连接 {self.address}: {last_error}")
+
+    def check_current_focus(self) -> bool:
+        """Report whether this call had to restore the device.
+
+        ``True`` means the caller's cached frame is stale because the device
+        state changed, which is the same contract ``Device`` follows: a game
+        that is already reachable needs no recovery, so the frame still stands,
+        and one that is not gets started again.
+        """
+        if self._closed or self._client.connected:
+            return False
+        try:
+            self.connect()
+        except (DeviceUnavailable, PlayToolsError, OSError):
+            pass
+        else:
+            return True
+        try:
+            self.launch()
+        except (DeviceUnavailable, PlayToolsError, OSError):
+            return False
+        return True
+
+    @property
+    def is_avd_like(self) -> bool:
+        """This backend injects touches directly; it is never AVD-like."""
+        return False
+
+    @property
+    def supports_keyevent(self) -> bool:
+        """PlayTools carries touches only; callers must tap the on-screen button."""
+        return False
+
+    @property
+    def owns_simulator(self) -> bool:
+        """The game window is the device here; there is no emulator to stop."""
+        return False
+
+    @property
+    def recovers_by_restart(self) -> bool:
+        """Recovering a dead service here means starting the game again.
+
+        Nothing else can bring the endpoint back: the PlayTools service lives
+        inside the game process, so an idle shutdown leaves no socket to
+        reconnect to until the game runs once more.
+        """
+        return True
+
+    @property
+    def maa_needs_adb(self) -> bool:
+        """PlayTools carries frames and touches; MAA must not open an adb server."""
+        return False
+
+    @property
+    def maa_touch_option(self) -> str:
+        """MAA reaches this window only through PlayTools touch injection.
+
+        The other touch modes talk to an Android device over adb, which this
+        backend does not have, so a configured ``maatouch`` cannot connect here.
+        """
+        return "MacPlayTools"
+
+    # -- frames ------------------------------------------------------------
+
+    def capture_frame(self) -> np.ndarray:
+        """Return one standard 1920x1080 RGB frame."""
+        self._ensure_connected()
+        with self._service_errors():
+            raw = self._client.screencap()
+        frame = geometry.crop_and_resize(raw, self.content_rect)
+        geometry.assert_standard_frame(frame)
+        return frame
+
+    def standard_frame(self) -> np.ndarray:
+        return self.capture_frame()
+
+    def screencap(self, *, recover: bool = True):
+        """Return the ``(payload, rgb, gray)`` triple ``Recognizer`` unpacks.
+
+        Mower's recognizer calls this rather than ``capture_frame``, and keeps
+        the payload slot for backends that hand back encoded bytes. PlayTools
+        decodes on its side, so the slot stays ``None`` exactly as it does for
+        the adb backend.
+        """
+        img = self.capture_frame()
+        gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+        return None, img, gray
+
+    def rebuild_screenshot(self) -> None:
+        """Nothing to rebuild: every frame reconnects if the socket dropped."""
+        return None
+
+    def rebuild_input(self) -> bool:
+        """Nothing to rebuild; ``True`` signals input is usable."""
+        return True
+
+    # -- input -------------------------------------------------------------
+
+    def tap(self, point: tuple[int, int]) -> None:
+        self._ensure_connected()
+        with self._service_errors():
+            for window_point in geometry.gesture_to_window([point], self.content_rect):
+                self._client.tap(window_point)
+
+    def swipe(
+        self, start: tuple[int, int], end: tuple[int, int], duration: int = 100
+    ) -> None:
+        self.swipe_ext([start, end], [duration])
+
+    def swipe_ext(
+        self,
+        points: list[tuple[int, int]],
+        durations: list[int],
+        up_wait: int = 200,
+        *,
+        capture=False,
+    ):
+        """Replay a standard-frame gesture in window pixels.
+
+        ``capture`` asks for a frame taken while the finger is still down. The
+        PlayTools protocol has no such hook, so the frame is taken before the
+        release is sent; callers that request it get a frame consistent with
+        the gesture, just not one captured mid-press. The frame keeps the
+        ``(payload, rgb, gray)`` shape ``Recognizer.set_frame`` unpacks.
+        """
+        self._ensure_connected()
+        if not points:
+            raise ValueError("手势至少需要一个点")
+        window_points = geometry.gesture_to_window(points, self.content_rect)
+        total = sum(float(value) for value in durations) / 1000.0
+        if total <= 0:
+            total = 0.1
+        frame = None
+        if capture:
+            frame = self.screencap(recover=False)
+        with self._service_errors():
+            self._client.swipe(window_points, duration=total)
+        if up_wait > 0:
+            time.sleep(up_wait / 1000.0)
+        return frame
+
+    def send_keyevent(self, keycode: int) -> None:
+        """Unsupported: the protocol injects touches only.
+
+        Raising is deliberate. Silently accepting a key event would let a
+        caller believe the game received a BACK press it never saw.
+        """
+        raise NotImplementedError(f"PlayCover 后端不支持按键事件（keycode={keycode}）")
+
+    def send_text(self, text: str) -> None:
+        raise NotImplementedError("PlayCover 后端不支持文本输入")
+
+    def return_home(self) -> None:
+        raise NotImplementedError("PlayCover 后端无法返回桌面")
+
+    # -- application lifecycle ---------------------------------------------
+
+    def launch(self) -> None:
+        """Start the game and wait for the service to accept connections."""
+        self._check_open()
+        if self._client.connected:
+            return
+        # A window can outlive its own service: PlayTools stops answering while
+        # the process still holds the port. Opening an application that is
+        # already running only brings its window forward, so that process has
+        # to be closed before the next open starts one that answers.
+        if _game_running():
+            logger.info("游戏进程仍在但服务无应答，重新启动游戏")
+            _quit_game()
+            if not _wait_for_game_exit(GAME_QUIT_TIMEOUT):
+                raise DeviceUnavailable(
+                    f"关闭游戏后 {GAME_QUIT_TIMEOUT:.0f}s 内进程仍在运行"
+                )
+        _open_game()
+        deadline = time.monotonic() + self.launch_timeout
+        while time.monotonic() < deadline:
+            try:
+                self.connect()
+                return
+            except (DeviceUnavailable, PlayToolsError):
+                time.sleep(LAUNCH_POLL_SECONDS)
+        raise DeviceUnavailable(
+            f"启动后 {self.launch_timeout:.0f}s 内未能连接 {self.address}"
+        )
+
+    def exit(self) -> None:
+        """Close the game, then drop the socket.
+
+        The service's own TERM command is not enough: it stops answering
+        without ending the process, which leaves a window that holds the port
+        but serves nothing. Asking the application to quit is what actually
+        closes it, so the endpoint is free for the next ``launch``.
+        """
+        if not self._client.connected:
+            return
+        try:
+            with self._service_errors():
+                self._client.terminate()
+        finally:
+            self._client.close()
+        _quit_game()
+
+
+def _game_running() -> bool:
+    """Whether the game process is in the process table."""
+    try:
+        result = subprocess.run(
+            ["pgrep", "-f", f"{GAME_BUNDLE_ID}.app/Arknights"],
+            check=False,
+            timeout=10,
+            capture_output=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("无法查询游戏进程: %s", exc)
+        return False
+    return result.returncode == 0
+
+
+def _wait_for_game_exit(timeout: float) -> bool:
+    """Wait until the game has left the process table."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _game_running():
+            return True
+        time.sleep(LAUNCH_POLL_SECONDS)
+    return not _game_running()
+
+
+def _open_game() -> None:
+    """Ask PlayCover to launch the game without waiting for it."""
+    try:
+        subprocess.run(
+            ["open", "-b", GAME_BUNDLE_ID],
+            check=False,
+            timeout=30,
+            capture_output=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DeviceUnavailable(f"无法启动游戏: {exc}") from exc
+
+
+def _quit_game() -> None:
+    """Ask the running game to close itself.
+
+    Addressed by bundle id rather than name: the application registers no
+    display name PlayCover resolves, and ``quit`` is honoured even while the
+    window is behind a lock screen.
+    """
+    try:
+        subprocess.run(
+            ["osascript", "-e", f'tell application id "{GAME_BUNDLE_ID}" to quit'],
+            check=False,
+            timeout=30,
+            capture_output=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("关闭游戏失败: %s", exc)
+
+
+def _coerce_rect(rect: ContentRect | Iterable[int]) -> ContentRect:
+    if isinstance(rect, ContentRect):
+        return rect
+    values = tuple(rect)
+    if len(values) != 4:
+        raise GeometryError(f"content_rect 需要 4 个整数，收到 {values!r}")
+    return ContentRect(*(int(value) for value in values))

@@ -82,6 +82,8 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 # Standalone tool output and messages printed before the window exists.
 "arknights_mower/utils/git_rev.py" = ["T201"]
 "arknights_mower/utils/windows_permissions.py" = ["T201"]
+"arknights_mower/utils/device/playcover/calibrate.py" = ["T201"]
+"arknights_mower/utils/device/playcover/verify.py" = ["T201"]
 "webview_ui.py" = ["T201"]
 # Developer, build and repository tools report on stdout.
 "scripts/**" = ["T201"]

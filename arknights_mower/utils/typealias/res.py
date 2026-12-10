@@ -2,6 +2,9 @@ from typing import Literal
 
 Res = Literal[
     "selection_slot_digits",
+    "return",
+    "return_close",
+    "return_light",
     "recycle/dashboard",
     "room/recycle",
     "12cadpa",

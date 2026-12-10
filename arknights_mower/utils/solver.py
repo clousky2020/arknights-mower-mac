@@ -436,8 +436,25 @@ class BaseSolver:
     def back(self, interval: float = 1) -> None:
         """send back keyevent"""
         self._observation_remaining()
-        self.device.send_keyevent(KeyCode.KEYCODE_BACK)
+        if self.device.supports_keyevent:
+            self.device.send_keyevent(KeyCode.KEYCODE_BACK)
+        else:
+            self.tap_return_button()
         self.sleep(interval)
+
+    RETURN_BUTTON_SCOPE = ((0, 0), (270, 120))
+    CLOSE_BUTTON_SCOPE = ((1800, 0), (1920, 130))
+
+    def tap_return_button(self) -> None:
+        """Tap the on-screen exit on backends that inject touches only."""
+        for res, scope in (
+            ("return", self.RETURN_BUTTON_SCOPE),
+            ("return_light", self.RETURN_BUTTON_SCOPE),
+            ("return_close", self.CLOSE_BUTTON_SCOPE),
+        ):
+            if self.tap_element(res, scope=scope, judge=False):
+                return
+        logger.warning("未找到返回按钮")
 
     def scene(self) -> int:
         """get the current scene in the game"""

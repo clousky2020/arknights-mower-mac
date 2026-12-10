@@ -18,6 +18,7 @@ export const presetLabels = {
   'macos.bluestacks_air': 'BlueStacks Air',
   'macos.avd': 'Android Virtual Device',
   'macos.mumu_pro': 'MuMu Pro',
+  'macos.playcover': 'PlayCover（iOS）',
   'linux.waydroid': 'Waydroid',
   'linux.avd': 'Android Virtual Device',
   'linux.redroid': 'redroid',
@@ -448,6 +449,9 @@ const presetPlaceholders = {
     instance_name: '选填',
     last_serial: '例如：127.0.0.1:5555'
   },
+  'macos.playcover': {
+    last_serial: '例如：127.0.0.1:1717'
+  },
   'macos.mumu_pro': {
     installation_path: '例如：/Applications/MuMuPlayer.app',
     manager_path: '例如：/Applications/MuMuPlayer.app/Contents/MacOS/mumutool',
@@ -566,6 +570,7 @@ export function deviceSettingsState({
       profile.installation_path?.trim() &&
       profile.config_path?.trim()
     )
+  const playcover = profile.preset_id === 'macos.playcover'
   const mumuPro = profile.preset_id === 'macos.mumu_pro'
   const boundMumuPro =
     mumuPro &&
@@ -734,7 +739,9 @@ export function deviceSettingsState({
       ? repairFields
       : manual
         ? [manualMumu ? 'mumu_manual_serial' : 'last_serial']
-        : []
+        : playcover
+          ? ['last_serial']
+          : []
   const needsConfigPath =
     ['windows.bluestacks5', 'linux.waydroid', 'linux.redroid'].includes(profile.preset_id) ||
     repairFields.includes('config_path')
@@ -746,6 +753,7 @@ export function deviceSettingsState({
     !(air && ['manager_path', 'config_path', 'instance_id', 'instance_name'].includes(key)) &&
     !(key === 'mumu_manual_serial' && !manualMumu) &&
     !(key === 'last_serial' && manualMumu) &&
+    !(playcover && key !== 'last_serial') &&
     !(key === 'config_path' && !needsConfigPath)
   const buildField = (key) => {
     const options =
@@ -762,7 +770,12 @@ export function deviceSettingsState({
                 : backendOptions[key]
     const presetsMap = presetPlaceholders[profile.preset_id] || presetPlaceholders.default
     const placeholder = presetsMap[key] || presetPlaceholders.default[key] || ''
-    const help = mumuPro
+    const help = playcover
+      ? {
+          last_serial:
+            'PlayTools 在游戏进程内监听的地址，通常为 127.0.0.1:1717。PlayCover 不经过 adb，填好后直接“测试连接”。'
+        }[key] || ''
+      : mumuPro
       ? {
           installation_path:
             'MuMu Pro 应用路径；留空时使用 /Applications/MuMuPlayer.app。用于发现和核验所选实例。',
@@ -873,7 +886,9 @@ export function deviceSettingsState({
       : genymotion
         ? 'Genymotion 属于 Linux 兼容性记录，不代表永久支持承诺。发现能力取决于官方 gmtool 可确认的输出；管理工具缺失、版本不兼容或输出不完整时，请使用高级手动配置。'
         : '',
-    bindingHelp: air
+    bindingHelp: playcover
+      ? 'PlayCover（iOS）经 PlayTools 直接连接游戏进程，不使用 adb。请先启动游戏、保持窗口可见并解锁屏幕；mower 不负责启动或关闭 PlayCover。'
+      : air
       ? 'BlueStacks Air 仅检测应用与 ADB 连接，请在应用中手动开启 ADB、启动或关闭模拟器。'
       : avd
         ? '检测实例或选择目标时，会尝试启动已停止的 AVD。此次选择仅授权本次启动，定时任务不复用此授权。普通退出不会关闭 AVD；在“任务结束后”选择“关闭模拟器”时，仅关闭 mower 启动的目标，再次启动仍需确认。'

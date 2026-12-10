@@ -2537,3 +2537,41 @@ it('keeps a MuMu Pro instance error visible without hiding other candidates', ()
   expect(state.instances.options[0].label).toContain('操作失败')
   expect(state.instances.options[1].label).toContain('已停止')
 })
+
+it('offers PlayCover on macOS and asks only for the PlayTools address', () => {
+  const state = deviceSettingsState({
+    profile: { ...profile, preset_id: 'macos.playcover', last_serial: '' },
+    metadata: { host_platform: 'macos' }
+  })
+  expect(state.fields.map((field) => field.key)).toEqual(['last_serial'])
+  expect(state.fields[0].placeholder).toBe('例如：127.0.0.1:1717')
+  expect(state.fields[0].help).toContain('PlayTools')
+  expect(state.actions.startBound.visible).toBe(false)
+})
+
+it('lists the PlayCover preset under macOS only', () => {
+  const mac = deviceSettingsState({
+    profile,
+    metadata: { host_platform: 'macos' },
+    advanced: true
+  })
+  const windows = deviceSettingsState({
+    profile,
+    metadata: { host_platform: 'windows' },
+    advanced: true
+  })
+  const macOptions = mac.fields.find((field) => field.key === 'preset_id').options
+  const windowsOptions = windows.fields.find((field) => field.key === 'preset_id').options
+  expect(macOptions).toContainEqual({ value: 'macos.playcover', label: 'PlayCover（iOS）' })
+  expect(windowsOptions.map((option) => option.value)).not.toContain('macos.playcover')
+})
+
+it('treats the PlayTools address as the whole PlayCover target', () => {
+  const state = deviceSettingsState({
+    profile: { ...profile, preset_id: 'macos.playcover', last_serial: '127.0.0.1:1717' },
+    metadata: { host_platform: 'macos' }
+  })
+  expect(state.summary).toBe('PlayCover（iOS） · 127.0.0.1:1717')
+  expect(state.bindingHelp).toContain('不使用 adb')
+  expect(state.actions.discover.visible).toBe(false)
+})
