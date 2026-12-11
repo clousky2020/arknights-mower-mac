@@ -340,18 +340,19 @@ class PlayCoverDevice:
         self._check_open()
         if self._client.connected:
             return
-        # A window can outlive its own service: PlayTools stops answering while
-        # the process still holds the port. Opening an application that is
-        # already running only brings its window forward, so that process has
-        # to be closed before the next open starts one that answers.
-        if _game_running():
+        # A running game is not necessarily a dead one: PlayTools only starts
+        # listening once the game reaches its first frame, so a window that was
+        # opened a moment ago still has nothing to connect to. Give it the same
+        # budget as a fresh start before deciding the service is gone.
+        if _game_running() and not self._connect_within(self.launch_timeout):
             logger.info("游戏进程仍在但服务无应答，重新启动游戏")
             _quit_game()
             if not _wait_for_game_exit(GAME_QUIT_TIMEOUT):
                 raise DeviceUnavailable(
                     f"关闭游戏后 {GAME_QUIT_TIMEOUT:.0f}s 内进程仍在运行"
                 )
-        _open_game()
+        if not _game_running():
+            _open_game()
         deadline = time.monotonic() + self.launch_timeout
         while time.monotonic() < deadline:
             try:
@@ -362,6 +363,18 @@ class PlayCoverDevice:
         raise DeviceUnavailable(
             f"启动后 {self.launch_timeout:.0f}s 内未能连接 {self.address}"
         )
+
+    def _connect_within(self, timeout: float) -> bool:
+        """Try to connect for up to ``timeout`` seconds; report whether it worked."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                self.connect()
+                return True
+            except (DeviceUnavailable, PlayToolsError):
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(LAUNCH_POLL_SECONDS)
 
     def exit(self) -> None:
         """Close the game, then drop the socket.

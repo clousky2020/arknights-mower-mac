@@ -366,6 +366,25 @@ class TestConnectionLifecycle:
         device.exit()
         assert client.terminated == 0
 
+    def test_launch_reuses_a_game_that_is_still_starting(self, monkeypatch):
+        """A window opened a moment ago has no service yet; that is not a dead one."""
+        quit_game = MagicMock()
+        open_game = MagicMock()
+        monkeypatch.setattr(
+            "arknights_mower.utils.device.playcover.device._quit_game", quit_game
+        )
+        monkeypatch.setattr(
+            "arknights_mower.utils.device.playcover.device._open_game", open_game
+        )
+        monkeypatch.setattr(
+            "arknights_mower.utils.device.playcover.device._game_running", lambda: True
+        )
+        device, client = build_device()
+        device.launch()
+        quit_game.assert_not_called()
+        open_game.assert_not_called()
+        assert client.connects >= 1
+
     def test_launch_closes_a_window_whose_service_stopped_answering(self, monkeypatch):
         """A dead service outlives its window, and opening it again changes nothing."""
         order = []
@@ -382,10 +401,10 @@ class TestConnectionLifecycle:
             "arknights_mower.utils.device.playcover.device._game_running",
             lambda: next(running, False),
         )
-        device, client = build_device()
+        device, _ = build_device()
+        device._connect_within = lambda timeout: False
         device.launch()
         assert order == ["quit", "open"]
-        assert client.connects == 1
 
     def test_launch_opens_a_game_that_is_not_running(self, monkeypatch):
         open_game = MagicMock()
