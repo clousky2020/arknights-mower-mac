@@ -207,7 +207,7 @@ from arknights_mower.utils.replacement_check import (
     run_replacement_check,
     sync_replacement_checks,
 )
-from arknights_mower.utils.resident_timer import resident_timer_is_blank
+from arknights_mower.utils.resident_timer import resident_timer_is_blank, timer_rows
 from arknights_mower.utils.resource_pkg import refresh_resource_at_boundary
 from arknights_mower.utils.resting_priority import (
     RestingTier,
@@ -1111,6 +1111,11 @@ class _DormRemovalFrame:
         )
 
 
+# 宿舍读时失败的诊断存盘：每个槽位五分钟一份，整进程最多 30 份。
+DORM_TIMER_DIAGNOSTIC_INTERVAL = 300.0
+DORM_TIMER_DIAGNOSTIC_LIMIT = 30
+
+
 class BaseSchedulerSolver(
     ClueCreditMixin, ClueGiftMixin, EmergencyRecoveryMixin, SceneGraphSolver, BaseMixin
 ):
@@ -1304,6 +1309,7 @@ class BaseSchedulerSolver(
         remaining = self.read_time(cord, None)
         if remaining is None:
             if room.startswith("dorm") and not self._slot_timer_is_blank(cord):
+                self._dump_dorm_timer_diagnostic(room, index, cord)
                 raise RecognizeError(f"房间 {room} 第 {index + 1} 槽位恢复倒计时未核实")
             if not room.startswith("dorm"):
                 logger.info(
@@ -1336,6 +1342,94 @@ class BaseSchedulerSolver(
         if clock.size == 0:
             return False
         return resident_timer_is_blank(clock, int(y1))
+
+    def _dump_dorm_timer_diagnostic(self, room, index, cord) -> None:
+        """宿舍读时失败时存下整屏、失败条带和七个候选条带，供离线判断。
+
+        PlayCover 把窗口画面重采样到 1080p，条带可能整体偏移一两像素。只有
+        存下当时的原图，才能分清是条带位置偏移、字形不符，还是这一格本来
+        没有倒计时。每个槽位五分钟内最多一份，整进程最多 30 份；存盘失败不
+        影响原有报错。
+        """
+        try:
+            img = getattr(getattr(self, "recog", None), "img", None)
+            if not isinstance(img, np.ndarray) or img.ndim != 3:
+                return
+            written = getattr(self, "_dorm_timer_diagnostic_written", 0)
+            if written >= DORM_TIMER_DIAGNOSTIC_LIMIT:
+                return
+            now = monotonic()
+            stamps = getattr(self, "_dorm_timer_diagnostic_stamps", None)
+            if stamps is None:
+                stamps = {}
+                self._dorm_timer_diagnostic_stamps = stamps
+            key = (room, index)
+            last = stamps.get(key)
+            if last is not None and now - last < DORM_TIMER_DIAGNOSTIC_INTERVAL:
+                return
+            stamps[key] = now
+            self._dorm_timer_diagnostic_written = written + 1
+            os.makedirs("debug", exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            stem = f"debug/dorm_timer_{stamp}_{room}_{index + 1}"
+            cv2.imwrite(
+                f"{stem}_frame.jpg",
+                cv2.cvtColor(img, cv2.COLOR_RGB2BGR),
+                [cv2.IMWRITE_JPEG_QUALITY, 95],
+            )
+            (x1, y1), (x2, y2) = cord
+            self._save_enlarged_timer_picture(
+                img,
+                (int(x1), int(y1), int(x2) - int(x1), int(y2) - int(y1)),
+                f"{stem}_strip.png",
+            )
+            tiles = []
+            for top in sorted(timer_rows()):
+                tile = self._enlarged_timer_picture(img, (1650, top, 130, 35))
+                if tile is None:
+                    continue
+                label = np.full((tile.shape[0], 96, 3), 255, dtype=np.uint8)
+                cv2.putText(
+                    label,
+                    str(top),
+                    (6, tile.shape[0] - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1.0,
+                    (0, 0, 0),
+                    2,
+                )
+                tiles.append(np.hstack((label, tile)))
+            if tiles:
+                gap = np.full((8, tiles[0].shape[1], 3), 255, dtype=np.uint8)
+                montage = tiles[0]
+                for tile in tiles[1:]:
+                    montage = np.vstack((montage, gap, tile))
+                cv2.imwrite(f"{stem}_rows.png", montage)
+            logger.info(
+                f"宿舍读时失败画面已保存：{stem}_frame.jpg，"
+                f"同目录另有失败条带与七个候选条带",
+                extra={"log_room": room},
+            )
+        except Exception as e:  # 诊断存盘不能影响原有报错
+            logger.debug(f"宿舍读时失败画面存盘失败：{e}")
+
+    @staticmethod
+    def _enlarged_timer_picture(img, rect, *, scale=4):
+        """按矩形截取计时条带并放大，返回 BGR 图；越界或为空时返回 None。"""
+        x, y, width, height = rect
+        strip = img[y : y + height, x : x + width]
+        if strip.shape[:2] != (height, width):
+            return None
+        enlarged = cv2.resize(
+            strip, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST
+        )
+        return cv2.cvtColor(enlarged, cv2.COLOR_RGB2BGR)
+
+    def _save_enlarged_timer_picture(self, img, rect, path) -> None:
+        """把一块计时条带放大后存盘；条带为空时跳过。"""
+        picture = self._enlarged_timer_picture(img, rect)
+        if picture is not None:
+            cv2.imwrite(path, picture)
 
     def _task_failure_snapshot(self, task, rooms, *, arrangement_room=None):
         """失败任务仅由新观测或相关安排变化重新准入，不使用时钟计时。"""

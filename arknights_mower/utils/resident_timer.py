@@ -20,6 +20,11 @@ _MIN_OUTLINE_MARGIN = 8  # 判读字与次优字的轮廓差异下限。
 _MAX_OUTSIDE_STROKE = 48  # JPEG 帧在灰底与白笔画交界处留下暗边和浅亮点。
 
 
+def timer_rows() -> tuple[int, ...]:
+    """整屏上可见的七个计时条带顶端纵坐标，从左上到右下按卡片顺序排列。"""
+    return _TIMER_ROWS
+
+
 def is_resident_timer_scope(scope):
     (left, top), (right, bottom) = scope
     return left == 1650 and right == 1780 and top in _TIMER_ROWS and bottom == top + 35
@@ -82,6 +87,13 @@ def resident_timer_is_blank(gray, top):
     if 125 <= low <= high <= 149:
         background_pixels = cv2.countNonZero(cv2.inRange(gray, 131, 143))
         if gray.size - background_pixels <= 4:
+            return True
+    # 计时栏右缘压着卡片边线，PlayCover 下这一整列暗到 124。它属于卡面而非
+    # 计时栏，只允许落在条带最外侧的那一列；有倒计时的条带底色本身就落在
+    # 灰底之外，越界像素成片出现，不会因此判为空栏。
+    if 120 <= low <= high <= 143:
+        columns = np.flatnonzero((gray < 131).any(axis=0))
+        if columns.size == 1 and columns[0] in (0, gray.shape[1] - 1):
             return True
     # 卡片下沿在不同后端上短几行，条带尾部会落在界面底色上（整行暗于灰底）。
     # 这些行不属于计时栏；只看它们会把空栏误判成有倒计时。
