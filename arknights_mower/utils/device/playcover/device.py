@@ -40,7 +40,7 @@ GAME_BUNDLE_ID = "com.hypergryph.arknights"
 GAME_QUIT_TIMEOUT = 30.0
 
 
-class DeviceUnavailable(RuntimeError):
+class DeviceUnavailable(ConnectionError):
     """The PlayTools service could not be reached."""
 
 
