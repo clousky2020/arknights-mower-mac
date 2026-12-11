@@ -894,6 +894,28 @@ class TestBaseScheduler(unittest.TestCase):
         )
 
     @patch.object(BaseSchedulerSolver, "__init__", lambda x: None)
+    def test_dormitory_time_read_failure_with_blank_timer_is_not_an_error(self):
+        """满心情的宿舍岗位不显示倒计时，读不到数字不是故障。"""
+        solver = BaseSchedulerSolver()
+        solver.read_time = MagicMock(return_value=None)
+        solver.recog = SimpleNamespace(gray=np.full((1080, 1920), 137, dtype=np.uint8))
+
+        result = solver.read_operator_time("dormitory_1", 3, ((1650, 668), (1780, 703)))
+
+        self.assertIsInstance(result, datetime)
+
+    @patch.object(BaseSchedulerSolver, "__init__", lambda x: None)
+    def test_dormitory_time_read_failure_with_a_timer_is_an_error(self):
+        solver = BaseSchedulerSolver()
+        solver.read_time = MagicMock(return_value=None)
+        gray = np.full((1080, 1920), 137, dtype=np.uint8)
+        gray[680:700, 1670:1740] = 255
+        solver.recog = SimpleNamespace(gray=gray)
+
+        with self.assertRaises(RecognizeError):
+            solver.read_operator_time("dormitory_1", 3, ((1650, 668), (1780, 703)))
+
+    @patch.object(BaseSchedulerSolver, "__init__", lambda x: None)
     def test_backup_plan_solver_GreyytheLightningbearer(self):
         plan_config = {
             "room_2_3": [Room("雷蛇", "澄闪", ["炎狱炎熔", "格雷伊"])],

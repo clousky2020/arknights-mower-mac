@@ -1299,13 +1299,14 @@ class BaseSchedulerSolver(
         """从采集时刻计算倒计时终点。宿舍读时失败时保留待核实的恢复期限。"""
         remaining = self.read_time(cord, None)
         if remaining is None:
-            if room.startswith("dorm"):
+            if room.startswith("dorm") and not self._slot_timer_is_blank(cord):
                 raise RecognizeError(f"房间 {room} 第 {index + 1} 槽位恢复倒计时未核实")
-            logger.info(
-                f"{facility_label(room, getattr(self, 'op_data', None))} "
-                f"{index + 1}号位未显示干员倒计时，按非工作状态或心情耗尽处理",
-                extra={"log_room": room},
-            )
+            if not room.startswith("dorm"):
+                logger.info(
+                    f"{facility_label(room, getattr(self, 'op_data', None))} "
+                    f"{index + 1}号位未显示干员倒计时，按非工作状态或心情耗尽处理",
+                    extra={"log_room": room},
+                )
             return datetime.now()
         if (
             not isinstance(remaining, (int, float))
@@ -1317,6 +1318,20 @@ class BaseSchedulerSolver(
         if not isinstance(sampled_at, datetime):
             sampled_at = datetime.now()
         return sampled_at + timedelta(seconds=remaining)
+
+    def _slot_timer_is_blank(self, cord) -> bool:
+        """计时栏是否只有灰底。满心情的岗位不显示倒计时，OCR 必然读不到数字。"""
+        img = getattr(getattr(self, "recog", None), "gray", None)
+        if not isinstance(img, np.ndarray) or img.ndim != 2:
+            return False
+        try:
+            (x1, y1), (x2, y2) = cord
+            clock = img[int(y1) : int(y2), int(x1) : int(x2)]
+        except (TypeError, ValueError):
+            return False
+        if clock.size == 0:
+            return False
+        return resident_timer_is_blank(clock, int(y1))
 
     def _task_failure_snapshot(self, task, rooms, *, arrangement_room=None):
         """失败任务仅由新观测或相关安排变化重新准入，不使用时钟计时。"""
