@@ -776,18 +776,18 @@ export function deviceSettingsState({
             'PlayTools 在游戏进程内监听的地址，通常为 127.0.0.1:1717。PlayCover 不经过 adb，填好后直接“测试连接”。'
         }[key] || ''
       : mumuPro
-      ? {
-          installation_path:
-            'MuMu Pro 应用路径；留空时使用 /Applications/MuMuPlayer.app。用于发现和核验所选实例。',
-          manager_path: 'mumutool 路径；留空时从应用路径查找。核验所选实例后可启动或关闭该实例。',
-          instance_id: '从检测结果中选择的实例序号；手动填写 ADB 地址时无需填写。',
-          last_serial: profile.topology_fingerprint
-            ? '检测连接时从已选实例读取当前 ADB 地址；无需手动维护。'
-            : '手动模式下填写目标实例的 ADB 地址，例如 127.0.0.1:16384。'
-        }[key] ||
-        fieldHelpTexts[key] ||
-        ''
-      : fieldHelpTexts[key] || ''
+        ? {
+            installation_path:
+              'MuMu Pro 应用路径；留空时使用 /Applications/MuMuPlayer.app。用于发现和核验所选实例。',
+            manager_path: 'mumutool 路径；留空时从应用路径查找。核验所选实例后可启动或关闭该实例。',
+            instance_id: '从检测结果中选择的实例序号；手动填写 ADB 地址时无需填写。',
+            last_serial: profile.topology_fingerprint
+              ? '检测连接时从已选实例读取当前 ADB 地址；无需手动维护。'
+              : '手动模式下填写目标实例的 ADB 地址，例如 127.0.0.1:16384。'
+          }[key] ||
+          fieldHelpTexts[key] ||
+          ''
+        : fieldHelpTexts[key] || ''
     const span = [
       'instance_id',
       'instance_name',
@@ -889,16 +889,16 @@ export function deviceSettingsState({
     bindingHelp: playcover
       ? 'PlayCover（iOS）经 PlayTools 直接连接游戏进程，不使用 adb。请先启动游戏、保持窗口可见并解锁屏幕；mower 不负责启动或关闭 PlayCover。'
       : air
-      ? 'BlueStacks Air 仅检测应用与 ADB 连接，请在应用中手动开启 ADB、启动或关闭模拟器。'
-      : avd
-        ? '检测实例或选择目标时，会尝试启动已停止的 AVD。此次选择仅授权本次启动，定时任务不复用此授权。普通退出不会关闭 AVD；在“任务结束后”选择“关闭模拟器”时，仅关闭 mower 启动的目标，再次启动仍需确认。'
-        : redroid
-          ? '仅发现本机 Docker 的 redroid 容器。检测或选择目标时尝试启动已停止的容器；定时任务不复用此次启动授权，新会话只读取同一容器的当前端口；退出保留容器。远程 Docker、Podman、Kubernetes、自定义镜像和非标准网络请使用高级手动配置。'
-          : genymotion
-            ? '仅使用官方 gmtool 发现和启动实例，检测或选择目标时尝试启动已停止的 VM；定时任务不复用此次启动授权。新会话只复核所选 VM，目标失效时不切换到其他 VM；连接经 ADB 只读检测通过后保存。退出 mower 保留 VM。'
-            : waydroid
-              ? '检测使用 waydroid status 与官方会话信息，已停止的所选会话可自动启动，通过 IP:5555 验证连接。新会话复核同一用户与数据目录；地址缺失或不唯一时，请核对官方状态并补充 serial，非标准环境可使用“其他模拟器”。'
-              : '',
+        ? 'BlueStacks Air 仅检测应用与 ADB 连接，请在应用中手动开启 ADB、启动或关闭模拟器。'
+        : avd
+          ? '检测实例或选择目标时，会尝试启动已停止的 AVD。此次选择仅授权本次启动，定时任务不复用此授权。普通退出不会关闭 AVD；在“任务结束后”选择“关闭模拟器”时，仅关闭 mower 启动的目标，再次启动仍需确认。'
+          : redroid
+            ? '仅发现本机 Docker 的 redroid 容器。检测或选择目标时尝试启动已停止的容器；定时任务不复用此次启动授权，新会话只读取同一容器的当前端口；退出保留容器。远程 Docker、Podman、Kubernetes、自定义镜像和非标准网络请使用高级手动配置。'
+            : genymotion
+              ? '仅使用官方 gmtool 发现和启动实例，检测或选择目标时尝试启动已停止的 VM；定时任务不复用此次启动授权。新会话只复核所选 VM，目标失效时不切换到其他 VM；连接经 ADB 只读检测通过后保存。退出 mower 保留 VM。'
+              : waydroid
+                ? '检测使用 waydroid status 与官方会话信息，已停止的所选会话可自动启动，通过 IP:5555 验证连接。新会话复核同一用户与数据目录；地址缺失或不唯一时，请核对官方状态并补充 serial，非标准环境可使用“其他模拟器”。'
+                : '',
     // The status tag explains how a connection is verified and when the form is
     // written; the notice above the buttons carries only preset-specific guidance.
     connectionHelp: managedStart
