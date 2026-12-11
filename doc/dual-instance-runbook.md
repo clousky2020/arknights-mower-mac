@@ -41,6 +41,7 @@ cd /Users/mac/software_project/mower-account2 && nohup ./start.sh > /tmp/acc2_st
 4. **`2f0fe47f6` fix(timer)**: `resident_timer_is_blank` 裁掉条带尾部连续整行暗于 131 的像素（PlayCover 卡片下沿比固定 35 行条带短 4 行）。
 5. **`d3c0a1133` fix(schedule)**: `read_operator_time` 宿舍读时失败时先判 `_slot_timer_is_blank(cord)`——空栏按满心情处理返回 `datetime.now()`，非空栏才抛 `RecognizeError`。修复了宿舍 1 第 4 岗满心情卡死（心情读数 23.9 走不到原 `measured == 24` 分支）。
 6. **`1f585c1f7` + `3599510ea` fix(playcover)**: `launch()` 不再见了进程就杀——先 `_connect_within(launch_timeout)` 连接+截图验证；`_connect_within` 用 `capture_frame()` 做健康检查（握手 OKAY 不代表截图线程活着，僵尸态连接成功但 SCRN 永久超时）。
+7. **`6ec8ec341` fix(playcover)**: `DeviceUnavailable` 改继承 `ConnectionError`（原 `RuntimeError`）。worker 循环的 RuntimeError 分支连续两次即 raise，且 `wait_for_recovery` 只重试 `RECOVERABLE_DEVICE_ERRORS`（ConnectionError 系），僵尸超时第二次会终止 worker（12:12 实测停摆 7 分钟并导致订单过期漏单）。改后走 ConnectionError 分支 + 30 秒冷却重试。**漏单根因闭合**：漏单不是 PlayCover 卡顿，是 worker 停摆窗口内订单过期——修好本条即消除该类漏单。
 
 ## 三、PlayCover 后端的关键事实（勿重测）
 
