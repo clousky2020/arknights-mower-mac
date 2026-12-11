@@ -365,13 +365,20 @@ class PlayCoverDevice:
         )
 
     def _connect_within(self, timeout: float) -> bool:
-        """Try to connect for up to ``timeout`` seconds; report whether it worked."""
+        """Connect and prove the service answers, within ``timeout`` seconds.
+
+        The handshake alone does not prove health: a zombie service still
+        accepts connections but never returns a frame. ``screencap`` is the
+        cheapest round trip that exercises the answering side.
+        """
         deadline = time.monotonic() + timeout
         while True:
             try:
                 self.connect()
+                self.capture_frame()
                 return True
             except (DeviceUnavailable, PlayToolsError):
+                self._client.close()
                 if time.monotonic() >= deadline:
                     return False
                 time.sleep(LAUNCH_POLL_SECONDS)
