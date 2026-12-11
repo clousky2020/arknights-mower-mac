@@ -26283,6 +26283,8 @@ class BaseSchedulerSolver(
                     "准备开始 MAA 大型任务", extra={"log_group": "maa-integration"}
                 )
                 send_message("启动 MAA 大型任务", subject="准备启动 MAA 大型任务")
+                large_task_interrupted = False
+                maa_task_started = False
                 while True:
                     if config.stop_mower.is_set():
                         raise MowerExit
@@ -26399,7 +26401,6 @@ class BaseSchedulerSolver(
                         self.back_to_index()
                     if not large_task_start_allowed():
                         break
-                    large_task_interrupted = False
                     if selected_long == "rogue":
                         professional = conf.rogue.squad in _PROFESSIONAL_SQUADS
                         rogue_params = {
@@ -26687,6 +26688,7 @@ class BaseSchedulerSolver(
                         break
                     logger.info("启动", extra={"log_group": "maa-integration"})
                     large_task_started = True
+                    maa_task_started = True
                     self.MAA.start()
                     while self.MAA.running():
                         csleep(5)
@@ -26731,6 +26733,23 @@ class BaseSchedulerSolver(
 
                 if refresh_deferred:
                     return False
+
+                # MAA 结束时画面停在任务内部（肉鸽结算页等）。下一个任务
+                # 若从这里冷启动，恢复 5 次返回 + 退出重进约 2 分钟，恰好
+                # 吞掉紧跟其后的跑单订单窗口（12:12 与 13:23 两次漏单同因）。
+                if (
+                    selected_long == "rogue"
+                    and maa_task_started
+                    and not large_task_interrupted
+                    and not manual
+                ):
+                    from arknights_mower.utils.device.io_budget import (
+                        device_io_budget,
+                    )
+
+                    with device_io_budget(lambda: 90):
+                        self.recog.reset_after_external_control()
+                        self.back_to_index()
 
             elif not outer_idle_loop:
                 if selected_long == "ra":

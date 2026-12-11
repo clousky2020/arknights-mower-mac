@@ -133,8 +133,10 @@ def test_blackflow_starts_without_closing_game_and_returns_fresh_state(
         monkeypatch.setattr(base_schedule, "csleep", lambda _: stale_home(recog))
 
     def idle():
-        assert recog.last_scene is None
-        assert recog.scene == Scene.UNDEFINED
+        # 任务正常结束后会导航回首页（避免下一个任务从未知场景冷启动），
+        # 此时场景缓存是刚验证过的首页；中断/异常路径则保持空白缓存。
+        assert recog.last_scene in (None, Scene.INDEX)
+        assert recog.scene in (Scene.UNDEFINED, Scene.INDEX)
 
     solver.rest_until_next_task = MagicMock(side_effect=idle)
     solver.maa_plan_solver()

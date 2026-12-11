@@ -291,3 +291,52 @@ def test_boss_round_can_restart_when_its_settings_change(scheduler, field, value
     after = record.load_maa_blackflow_progress(boss=True)
     assert after["key"] != before["key"]
     assert after["completed"] is False
+
+
+@pytest.mark.parametrize("kind", ["rogue", "copilot"])
+def test_finished_rogue_returns_to_index_but_copilot_does_not(scheduler, kind):
+    """A finished rogue run leaves the game deep inside the mode's UI.
+
+    The next scheduled task then starts from an unknown scene, and the
+    recovery chain (five failed returns plus a full restart) takes about
+    two minutes - enough for a queued run-order window to expire. Walking
+    back to the index right after MAA finishes costs seconds instead.
+    Copilot submissions navigate on their own before each run, so its
+    finish path must stay untouched.
+    """
+    conf = base_schedule.config.conf
+    conf.maa_long_task_type = kind
+    conf.maa_rg_theme = "BlackFlow"
+    conf.rogue.mode = 0
+    scheduler.recog = MagicMock()
+    scheduler.back_to_index = MagicMock()
+    # The pre-submission navigation calls back_to_index once for every kind;
+    # only the rogue finish path adds one more.
+    before = scheduler.back_to_index.call_count
+    scheduler.maa_plan_solver([])
+    calls = scheduler.back_to_index.call_count - before
+    if kind == "rogue":
+        assert calls == 2
+    else:
+        assert calls == 1
+
+
+def test_interrupted_rogue_skips_the_return_navigation(scheduler):
+    """An interrupted run still has its window; the next task owns recovery.
+
+    ``maa_stop`` already tore the task down, and the schedule may hand off
+    mid-navigation; forcing a return here would only add latency to a path
+    that is about to be resumed.
+    """
+    conf = base_schedule.config.conf
+    conf.maa_long_task_type = "rogue"
+    conf.maa_rg_theme = "BlackFlow"
+    conf.rogue.mode = 0
+    scheduler.recog = MagicMock()
+    scheduler.back_to_index = MagicMock()
+    base_schedule.config.stop_maa.set()
+    try:
+        scheduler.maa_plan_solver([])
+    finally:
+        base_schedule.config.stop_maa.clear()
+    scheduler.back_to_index.assert_not_called()
