@@ -59,6 +59,17 @@ def _timer_gray(image):
     return None
 
 
+def _drop_trailing_background(gray):
+    """裁掉条带尾部落在界面底色上的整行，返回裁剪后的视图。"""
+    rows = gray.max(axis=1)
+    keep = len(rows)
+    while keep > 0 and rows[keep - 1] < 131:
+        keep -= 1
+    if keep == 0 or keep == len(rows):
+        return None
+    return gray[:keep]
+
+
 def resident_timer_is_blank(gray, top):
     """满心情卡的计时栏只留灰底。上端第四岗有逐行渐变的遮罩。"""
     low, high, _, _ = cv2.minMaxLoc(gray)
@@ -68,6 +79,13 @@ def resident_timer_is_blank(gray, top):
     if 125 <= low <= high <= 149:
         background_pixels = cv2.countNonZero(cv2.inRange(gray, 131, 143))
         if gray.size - background_pixels <= 4:
+            return True
+    # 卡片下沿在不同后端上短几行，条带尾部会落在界面底色上（整行暗于灰底）。
+    # 这些行不属于计时栏；只看它们会把空栏误判成有倒计时。
+    trimmed = _drop_trailing_background(gray)
+    if trimmed is not None:
+        t_low, t_high, _, _ = cv2.minMaxLoc(trimmed)
+        if 131 <= t_low <= t_high <= 143:
             return True
     return (
         top == 898

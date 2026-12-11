@@ -53,6 +53,22 @@ def test_blank_resident_timer_requires_gray_background(gray_level, pixels):
     assert not resident_timer.resident_timer_is_blank(clock, 690)
 
 
+def test_blank_timer_ignores_rows_below_the_card():
+    """卡片下沿短几行时，条带尾部落在界面底色上，仍应判为空栏。"""
+    clock = np.full((35, 130), 137, dtype=np.uint8)
+    clock[31:] = 49
+
+    assert resident_timer.resident_timer_is_blank(clock, 668)
+
+
+def test_blank_timer_keeps_a_timer_that_ends_below_the_card():
+    clock = np.full((35, 130), 137, dtype=np.uint8)
+    clock[10:20, 20:60] = 255
+    clock[31:] = 49
+
+    assert not resident_timer.resident_timer_is_blank(clock, 668)
+
+
 @pytest.mark.parametrize(
     ("name", "value", "mood_pixels"),
     [
