@@ -916,6 +916,53 @@ class TestBaseScheduler(unittest.TestCase):
             solver.read_operator_time("dormitory_1", 3, ((1650, 668), (1780, 703)))
 
     @patch.object(BaseSchedulerSolver, "__init__", lambda x: None)
+    @patch("arknights_mower.solvers.base_schedule.os.makedirs")
+    @patch("arknights_mower.solvers.base_schedule.cv2.imwrite")
+    def test_dormitory_time_read_failure_saves_diagnostic_pictures(
+        self, imwrite, _makedirs
+    ):
+        """读时失败时存下整屏、失败条带和七个候选条带，供离线判断。"""
+        solver = BaseSchedulerSolver()
+        solver.read_time = MagicMock(return_value=None)
+        gray = np.full((1080, 1920), 137, dtype=np.uint8)
+        gray[680:700, 1670:1740] = 255
+        solver.recog = SimpleNamespace(
+            gray=gray, img=np.zeros((1080, 1920, 3), dtype=np.uint8)
+        )
+
+        with self.assertRaises(RecognizeError):
+            solver.read_operator_time("dormitory_1", 3, ((1650, 668), (1780, 703)))
+
+        saved = [item.args[0] for item in imwrite.call_args_list]
+        self.assertEqual(len(saved), 3)
+        for name in saved:
+            self.assertTrue(name.startswith("debug/dorm_timer_"), name)
+        self.assertTrue(any(name.endswith("_frame.jpg") for name in saved), saved)
+        self.assertTrue(any(name.endswith("_strip.png") for name in saved), saved)
+        self.assertTrue(any(name.endswith("_rows.png") for name in saved), saved)
+
+    @patch.object(BaseSchedulerSolver, "__init__", lambda x: None)
+    @patch("arknights_mower.solvers.base_schedule.os.makedirs")
+    @patch("arknights_mower.solvers.base_schedule.cv2.imwrite")
+    def test_dormitory_time_read_failure_diagnostic_is_throttled_per_slot(
+        self, imwrite, _makedirs
+    ):
+        """同一槽位连续失败只存一份，避免每 20 秒写一次整屏。"""
+        solver = BaseSchedulerSolver()
+        solver.read_time = MagicMock(return_value=None)
+        gray = np.full((1080, 1920), 137, dtype=np.uint8)
+        gray[680:700, 1670:1740] = 255
+        solver.recog = SimpleNamespace(
+            gray=gray, img=np.zeros((1080, 1920, 3), dtype=np.uint8)
+        )
+
+        for _ in range(3):
+            with self.assertRaises(RecognizeError):
+                solver.read_operator_time("dormitory_1", 3, ((1650, 668), (1780, 703)))
+
+        self.assertEqual(imwrite.call_count, 3)
+
+    @patch.object(BaseSchedulerSolver, "__init__", lambda x: None)
     def test_backup_plan_solver_GreyytheLightningbearer(self):
         plan_config = {
             "room_2_3": [Room("雷蛇", "澄闪", ["炎狱炎熔", "格雷伊"])],

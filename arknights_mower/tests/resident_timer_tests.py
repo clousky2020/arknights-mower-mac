@@ -53,6 +53,21 @@ def test_blank_resident_timer_requires_gray_background(gray_level, pixels):
     assert not resident_timer.resident_timer_is_blank(clock, 690)
 
 
+def test_blank_timer_ignores_the_card_edge_column():
+    """计时栏右缘压着卡片边线时，整列暗于灰底仍应判为空栏。"""
+    clock = np.full((35, 130), 137, dtype=np.uint8)
+    clock[:, -1] = 124
+
+    assert resident_timer.resident_timer_is_blank(clock, 690)
+
+
+def test_blank_timer_keeps_a_dark_column_inside_the_bar():
+    clock = np.full((35, 130), 137, dtype=np.uint8)
+    clock[:, 64] = 124
+
+    assert not resident_timer.resident_timer_is_blank(clock, 690)
+
+
 def test_blank_timer_ignores_rows_below_the_card():
     """卡片下沿短几行时，条带尾部落在界面底色上，仍应判为空栏。"""
     clock = np.full((35, 130), 137, dtype=np.uint8)
