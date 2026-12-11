@@ -60,7 +60,10 @@ def _timer_gray(image):
 
 
 def _drop_trailing_background(gray):
-    """裁掉条带尾部落在界面底色上的整行，返回裁剪后的视图。"""
+    """裁掉条带尾部连续整行暗于灰底的像素，返回裁剪后的视图。
+
+    卡片下沿在部分后端上比固定条带短几行，尾部落在界面底色上。
+    """
     rows = gray.max(axis=1)
     keep = len(rows)
     while keep > 0 and rows[keep - 1] < 131:

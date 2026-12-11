@@ -1296,7 +1296,11 @@ class BaseSchedulerSolver(
         return cv2.matchTemplate(status, template, cv2.TM_CCOEFF_NORMED).max() >= 0.95
 
     def read_operator_time(self, room, index, cord):
-        """从采集时刻计算倒计时终点。宿舍读时失败时保留待核实的恢复期限。"""
+        """从采集时刻计算倒计时终点。
+
+        宿舍读时失败时保留待核实的恢复期限；满心情的岗位没有倒计时可读，
+        计时栏为空白，按非工作状态处理而不是报未核实。
+        """
         remaining = self.read_time(cord, None)
         if remaining is None:
             if room.startswith("dorm") and not self._slot_timer_is_blank(cord):
