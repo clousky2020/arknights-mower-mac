@@ -172,11 +172,23 @@ class PlayCoverDevice:
                 return
             except (DeviceUnavailable, PlayToolsError) as exc:
                 last_error = exc
+                logger.debug(
+                    "重连第 %d 次未成功（共 %d 次）：%s",
+                    attempt + 1,
+                    max(retries, 1),
+                    exc,
+                )
                 if attempt + 1 < max(retries, 1):
                     time.sleep(LAUNCH_POLL_SECONDS)
         if restarts > 0:
+            logger.info(
+                "重连 %d 次未成功，改为重启游戏：%s", max(retries, 1), last_error
+            )
             self.launch()
             return
+        logger.warning(
+            "重连 %d 次仍无法连接 %s：%s", max(retries, 1), self.address, last_error
+        )
         raise DeviceUnavailable(f"无法连接 {self.address}: {last_error}")
 
     def check_current_focus(self) -> bool:
@@ -191,13 +203,15 @@ class PlayCoverDevice:
             return False
         try:
             self.connect()
-        except (DeviceUnavailable, PlayToolsError, OSError):
-            pass
+        except (DeviceUnavailable, PlayToolsError, OSError) as exc:
+            logger.debug("空闲重连未能连上服务：%s", exc)
         else:
+            logger.debug("空闲重连已恢复服务")
             return True
         try:
             self.launch()
-        except (DeviceUnavailable, PlayToolsError, OSError):
+        except (DeviceUnavailable, PlayToolsError, OSError) as exc:
+            logger.warning("恢复服务失败，本轮不再尝试：%s", exc)
             return False
         return True
 
@@ -344,22 +358,46 @@ class PlayCoverDevice:
         # listening once the game reaches its first frame, so a window that was
         # opened a moment ago still has nothing to connect to. Give it the same
         # budget as a fresh start before deciding the service is gone.
-        if _game_running() and not self._connect_within(self.launch_timeout):
+        running = _game_running()
+        logger.info(
+            "准备恢复 PlayTools 服务：游戏进程%s，进程号 %s",
+            "仍在运行" if running else "未运行",
+            " ".join(_game_pids()) or "无",
+        )
+        if running and not self._connect_within(self.launch_timeout):
             logger.info("游戏进程仍在但服务无应答，重新启动游戏")
             _quit_game()
             if not _wait_for_game_exit(GAME_QUIT_TIMEOUT):
                 raise DeviceUnavailable(
                     f"关闭游戏后 {GAME_QUIT_TIMEOUT:.0f}s 内进程仍在运行"
                 )
+            logger.info("游戏进程已退出，重新打开游戏")
         if not _game_running():
             _open_game()
         deadline = time.monotonic() + self.launch_timeout
+        attempt = 0
+        last_error: Exception | None = None
+        previous = ""
         while time.monotonic() < deadline:
+            attempt += 1
             try:
                 self.connect()
-                return
-            except (DeviceUnavailable, PlayToolsError):
+            except (DeviceUnavailable, PlayToolsError) as exc:
+                last_error = exc
+                previous = self._report_connect_failure(
+                    "重开游戏后连接", attempt, deadline, exc, previous
+                )
                 time.sleep(LAUNCH_POLL_SECONDS)
+                continue
+            logger.debug("重开游戏后第 %d 次连接成功", attempt)
+            return
+        logger.warning(
+            "重开游戏后 %.0f 秒内未能连接 %s，共尝试 %d 次，最后一次错误：%s",
+            self.launch_timeout,
+            self.address,
+            attempt,
+            last_error,
+        )
         raise DeviceUnavailable(
             f"启动后 {self.launch_timeout:.0f}s 内未能连接 {self.address}"
         )
@@ -372,16 +410,52 @@ class PlayCoverDevice:
         cheapest round trip that exercises the answering side.
         """
         deadline = time.monotonic() + timeout
+        attempt = 0
+        previous = ""
         while True:
+            attempt += 1
             try:
                 self.connect()
                 self.capture_frame()
+                if attempt > 1:
+                    logger.info("服务已恢复应答（第 %d 次尝试）", attempt)
                 return True
-            except (DeviceUnavailable, PlayToolsError):
+            except (DeviceUnavailable, PlayToolsError) as exc:
+                previous = self._report_connect_failure(
+                    "连接", attempt, deadline, exc, previous
+                )
                 self._client.close()
                 if time.monotonic() >= deadline:
+                    logger.warning(
+                        "服务在 %.0f 秒内始终未应答，共尝试 %d 次，最后一次错误：%s",
+                        timeout,
+                        attempt,
+                        exc,
+                    )
                     return False
                 time.sleep(LAUNCH_POLL_SECONDS)
+
+    @staticmethod
+    def _report_connect_failure(
+        stage: str,
+        attempt: int,
+        deadline: float,
+        exc: Exception,
+        previous: str,
+    ) -> str:
+        """Log one failed attempt, keeping a long wait from flooding the log.
+
+        The reason a service stays unreachable matters far more than how many
+        times it was tried, so the first attempt, every change of error and
+        every tenth attempt are what reach the log.
+        """
+        message = str(exc)
+        remaining = max(deadline - time.monotonic(), 0.0)
+        if attempt == 1 or message != previous or attempt % 10 == 0:
+            logger.debug(
+                "%s第 %d 次未成功，剩余 %.0f 秒：%s", stage, attempt, remaining, message
+            )
+        return message
 
     def exit(self) -> None:
         """Close the game, then drop the socket.
@@ -401,19 +475,27 @@ class PlayCoverDevice:
         _quit_game()
 
 
-def _game_running() -> bool:
-    """Whether the game process is in the process table."""
+def _game_pids() -> list[str]:
+    """Every process id matching the game, oldest first."""
     try:
         result = subprocess.run(
             ["pgrep", "-f", f"{GAME_BUNDLE_ID}.app/Arknights"],
             check=False,
             timeout=10,
             capture_output=True,
+            text=True,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("无法查询游戏进程: %s", exc)
-        return False
-    return result.returncode == 0
+        return []
+    if result.returncode != 0:
+        return []
+    return result.stdout.split()
+
+
+def _game_running() -> bool:
+    """Whether the game process is in the process table."""
+    return bool(_game_pids())
 
 
 def _wait_for_game_exit(timeout: float) -> bool:
@@ -429,14 +511,23 @@ def _wait_for_game_exit(timeout: float) -> bool:
 def _open_game() -> None:
     """Ask PlayCover to launch the game without waiting for it."""
     try:
-        subprocess.run(
+        result = subprocess.run(
             ["open", "-b", GAME_BUNDLE_ID],
             check=False,
             timeout=30,
             capture_output=True,
+            text=True,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise DeviceUnavailable(f"无法启动游戏: {exc}") from exc
+    if result.returncode != 0:
+        logger.warning(
+            "启动游戏失败，返回码 %d：%s",
+            result.returncode,
+            (result.stderr or "").strip() or "无输出",
+        )
+        return
+    logger.debug("已请求启动游戏 %s", GAME_BUNDLE_ID)
 
 
 def _quit_game() -> None:
@@ -447,14 +538,24 @@ def _quit_game() -> None:
     window is behind a lock screen.
     """
     try:
-        subprocess.run(
+        result = subprocess.run(
             ["osascript", "-e", f'tell application id "{GAME_BUNDLE_ID}" to quit'],
             check=False,
             timeout=30,
             capture_output=True,
+            text=True,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("关闭游戏失败: %s", exc)
+        return
+    if result.returncode != 0:
+        logger.warning(
+            "关闭游戏失败，返回码 %d：%s",
+            result.returncode,
+            (result.stderr or "").strip() or "无输出",
+        )
+        return
+    logger.debug("已请求游戏退出")
 
 
 def _coerce_rect(rect: ContentRect | Iterable[int]) -> ContentRect:
